@@ -65,3 +65,26 @@ substitute a shared database URL or copy real data into this harness.
 The manual browser handover fixture is separate and uses
 `handover-manual.ps1`; it applies the real S2-01 migration and is not invoked by
 the combined verification runner. See [handover docs](../../docs/handover-s2-09.md).
+
+## Minikube connectivity exercise
+
+With the local Docker Desktop context selected and port 55433 free, use
+`run.ps1 -Minikube -KeepDatabase` to run the same migration and integration
+checks under the dedicated `unitrack-minikube-db-test` Compose project. This
+mode requires a fresh project and refuses to reuse existing project containers,
+volumes, or networks. The original runner project remains separate. PostgreSQL
+data is on tmpfs and will be lost when the test container stops.
+
+The Compose file publishes container port 5432 only on host loopback port
+55433. In the tested Docker Desktop Minikube profile, Pods reached the listener
+at `host.minikube.internal:55433`. This is driver dependent. Check connectivity
+from a Pod before provisioning runtime credentials. Keep the loopback binding.
+
+In the Step 3A run, after the harness finished, the disposable server's
+`pg_hba.conf` was updated to reject TCP login for the harness bootstrap role.
+Local administration through the container's Unix socket stayed available.
+That in-container rule is temporary and must be restored for a fresh test
+container before supplying service credentials. Use one restricted login per
+service, inheriting only its migration 006 group. Keep the corresponding
+connection strings in the Secret keys documented in the
+[Minikube runtime overlay](../../k8s/overlays/minikube/README.md).
