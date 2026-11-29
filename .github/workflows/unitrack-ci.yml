@@ -69,3 +69,100 @@ jobs:
 
       - name: Build Loans
         run: npm run build --workspace=@unitrack/loans
+
+  publish:
+    name: Publish ${{ matrix.target }} image
+    needs: validate
+    if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'jana-salman/UniTrack' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: web
+            tag_prefix: ci-test-sha
+            description: NON-PRODUCTION CI test image with synthetic Auth settings
+            build_args: |
+              NEXT_PUBLIC_SUPABASE_URL=https://unitrack-ci.invalid
+              NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=unitrack-ci-public-placeholder
+          - target: users
+            tag_prefix: sha
+            description: UniTrack Users service
+          - target: equipment
+            tag_prefix: sha
+            description: UniTrack Equipment service
+          - target: loans
+            tag_prefix: sha
+            description: UniTrack Loans service
+    env:
+      IMAGE_REF: ghcr.io/jana-salman/unitrack-${{ matrix.target }}:${{ matrix.tag_prefix }}-${{ github.sha }}-run-${{ github.run_id }}-${{ github.run_attempt }}
+      TARGET: ${{ matrix.target }}
+      DOCKER_BUILD_RECORD_UPLOAD: "false"
+
+    steps:
+      - name: Check out the validated commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build and load the runtime image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile
+          target: ${{ matrix.target }}
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ${{ env.IMAGE_REF }}
+          build-args: ${{ matrix.build_args || '' }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.title=UniTrack ${{ matrix.target }}
+            org.opencontainers.image.description=${{ matrix.description }}
+
+      - name: Verify runtime image and source labels
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.source" }}' "$IMAGE_REF")" = "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$IMAGE_REF")" = "$GITHUB_SHA"
+          docker run --rm --network none -i --entrypoint node "$IMAGE_REF" - "$TARGET" < .github/scripts/verify-runtime-image.cjs
+
+      - name: Reject packages that allow anonymous pulls
+        shell: bash
+        run: |
+          package=${IMAGE_REF#ghcr.io/}
+          package=${package%:*}
+          status=$(curl --silent --show-error --max-time 15 --output /dev/null \
+            --write-out '%{http_code}' --get --data-urlencode 'service=ghcr.io' \
+            --data-urlencode "scope=repository:$package:pull" https://ghcr.io/token)
+          case "$status" in
+            401|403) ;;
+            *) echo 'GHCR did not deny anonymous pulls. Check package visibility before publishing.' >&2; exit 1 ;;
+          esac
+
+      - name: Sign in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push image and record registry digest
+        shell: bash
+        run: |
+          docker push "$IMAGE_REF"
+          digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE_REF")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf '### %s\n\nTag: `%s`\n\nDigest reference: `%s@%s`\n' \
+            "$TARGET" "$IMAGE_REF" "${IMAGE_REF%:*}" "$digest" >> "$GITHUB_STEP_SUMMARY"
