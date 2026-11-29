@@ -25,6 +25,30 @@ $failed = 0
         @{ id = "sha256:$id"; repoDigests = @($Image | Where-Object { $_ -match '@sha256:' }) }
     }
 
+    function script:Image-Archive($Reference) {
+        $config = @{ digest = (Runtime $Reference).id }
+        $manifestType = 'application/vnd.oci.image.manifest.v1+json'
+        if ($Reference -match '@sha256:') {
+            $digest = ($Reference -split '@')[1]
+            return @{
+                descriptor = @{ digest = $digest; mediaType = 'application/vnd.docker.distribution.manifest.v2+json' }
+                blobs = @{ $digest = @{ config = $config } }
+            }
+        }
+
+        $digest = (Runtime "$Reference index").id
+        $manifest = (Runtime "$Reference manifest").id
+        $attestation = (Runtime "$Reference attestation").id
+        $platforms = @(
+            @{ digest = $manifest; mediaType = $manifestType; platform = @{ os = 'linux'; architecture = 'amd64' } }
+            @{ digest = $attestation; mediaType = $manifestType; platform = @{ os = 'unknown'; architecture = 'unknown' } }
+        )
+        @{
+            descriptor = @{ digest = $digest; mediaType = 'application/vnd.oci.image.index.v1+json' }
+            blobs = @{ $digest = @{ manifests = $platforms }; $manifest = @{ config = $config } }
+        }
+    }
+
     function script:Json($Object) { ConvertTo-Json -InputObject $Object -Depth 25 -Compress }
 
     function script:Get-CiMetadata($Path) {
@@ -81,15 +105,34 @@ $failed = 0
                 'image' {
                     if ($argsWithoutContext[1] -eq 'save') { $script:state.saved = $reference; return '' }
                     $name = [regex]::Match($reference, 'unitrack-(users|equipment|loans|web)').Groups[1].Value
+                    $revision = $script:approved.revision
+                    if ($script:state.localRevisionMismatch -ceq $name) { $revision = 'a' * 40 }
+                    $descriptor = (Image-Archive $reference).descriptor
+                    $id = $descriptor.digest
+                    if ($name -ceq 'web' -and $script:state.noWebDescriptor) {
+                        $descriptor = $null
+                        $id = (Runtime $reference).id
+                    }
                     return (Json @(@{
-                        Os = 'linux'; Architecture = 'amd64'; Config = @{ Labels = (New-Labels $name $script:approved.revision) }
-                        Id = (Runtime $reference).id; RepoDigests = @($reference)
+                        Os = 'linux'; Architecture = 'amd64'; Config = @{ Labels = (New-Labels $name $revision) }
+                        Id = $id; Descriptor = $descriptor; RepoDigests = @($reference)
                     }))
                 }
             }
         }
         if ($Tool -eq 'tar' -and $Arguments[0] -eq '-xOf') {
-            return (Json @{ manifests = @(@{ digest = ($script:state.saved -split '@')[1] }) })
+            $archive = Image-Archive $script:state.saved
+            if ($Arguments[-1] -ceq 'index.json') {
+                if ($script:state.wrongArchiveDigest) { $archive.descriptor.digest = 'sha256:' + ('0' * 64) }
+                return (Json @{ manifests = @($archive.descriptor) })
+            }
+            $digest = 'sha256:' + ($Arguments[-1] -replace '^blobs/sha256/', '')
+            $blob = $archive.blobs[$digest]
+            if (-not $blob) { throw 'Unexpected archive blob requested.' }
+            if ($script:state.ambiguousPlatform -and $blob.manifests) {
+                $blob.manifests[1].platform = @{ os = 'linux'; architecture = 'amd64' }
+            }
+            return (Json $blob)
         }
         if ($Tool -eq 'minikube') {
             if ($Arguments[-1] -eq 'cat /etc/machine-id') {
@@ -101,7 +144,11 @@ $failed = 0
                 if ($script:state.missingRollback -and $ref -eq 'unitrack-users:previous') {
                     throw 'Previous image unavailable.'
                 }
-                return (Json @{ status = (Runtime $ref) })
+                $runtime = Runtime $ref
+                if ($script:state.configMismatch -and $ref -match "unitrack-$($script:state.configMismatch)[:@]" -and $ref -notmatch ':previous$') {
+                    $runtime.id = 'sha256:' + ('f' * 64)
+                }
+                return (Json @{ status = $runtime })
             }
             return ''
         }
@@ -356,7 +403,7 @@ try {
         Configure { $script:state.noAuthRoute = $true }
         Expect-Error { Invoke-UniTrackDeployment -Apply } 'Auth route unavailable'
     }
-    Run-Test 'Apply preloads and deploys in order' {
+    Run-Test 'Apply verifies archive platform configs and deploys in order' {
         $root = Join-Path $testRoot 'success'
         $output = Invoke-UniTrackDeployment -Apply -ReportRoot $root 6>&1 | Out-String
         $state = Get-State
@@ -364,6 +411,50 @@ try {
         Assert-True ((($state.writes -replace ' .*') -join ',') -ceq 'users,equipment,loans,web') 'Wrong deployment order.'
         Assert-True ($report.status -eq 'deployed' -and $report.rollout.web.image -eq $state.web) 'Successful rollout was not recorded.'
         Assert-True (-not (($output + (ConvertTo-Json $report -Depth 12) + ($state.calls -join ' ')) -match 'sb_publishable_fixture_canary')) 'Credential canary was exposed.'
+    }
+    foreach ($target in @('users', 'web')) {
+        Run-Test "$target config digest mismatch stops before any Deployment patch" {
+            $state = Get-State
+            $state.configMismatch = $target
+            $root = Join-Path $testRoot "$target-config-mismatch"
+            Expect-Error { Invoke-UniTrackDeployment -Apply -ReportRoot $root } 'failed-before-patch'
+            $report = Get-Report $root
+            Assert-True ($state.writes.Count -eq 0 -and $report.failure -match "Imported $target image config differs") 'Wrong config digest was accepted.'
+        }
+
+        Run-Test "$target locally inspected image from an incorrect revision fails" {
+            $state = Get-State
+            $state.localRevisionMismatch = $target
+            $root = Join-Path $testRoot "$target-source-mismatch"
+            Expect-Error { Invoke-UniTrackDeployment -Apply -ReportRoot $root } 'failed-before-patch'
+            $report = Get-Report $root
+            Assert-True ($state.writes.Count -eq 0 -and $report.failure -match "revision or target mismatch for $target") 'Wrong local source revision was accepted.'
+        }
+    }
+    Run-Test 'backend archive must contain the approved manifest digest' {
+        $state = Get-State
+        $state.wrongArchiveDigest = $true
+        $root = Join-Path $testRoot 'wrong-archive-digest'
+        Expect-Error { Invoke-UniTrackDeployment -Apply -ReportRoot $root } 'failed-before-patch'
+        $report = Get-Report $root
+        Assert-True ($state.writes.Count -eq 0 -and $report.failure -match 'unique users image at the expected digest') 'Wrong archive manifest digest was accepted.'
+        Assert-True (-not ($state.calls -match '^minikube .*images import')) 'Unapproved archive was imported.'
+    }
+    Run-Test 'Web archive with ambiguous linux/amd64 manifests is rejected' {
+        $state = Get-State
+        $state.ambiguousPlatform = $true
+        $root = Join-Path $testRoot 'ambiguous-web-platform'
+        Expect-Error { Invoke-UniTrackDeployment -Apply -ReportRoot $root } 'failed-before-patch'
+        $report = Get-Report $root
+        Assert-True ($state.writes.Count -eq 0 -and $report.failure -match 'Expected one linux/amd64 manifest') 'Ambiguous Web archive was accepted.'
+        Assert-True (-not ($state.calls -match '^minikube .*image load')) 'Ambiguous Web archive was loaded.'
+    }
+    Run-Test 'Web config identity is verified when Docker reports no descriptor' {
+        $state = Get-State
+        $state.noWebDescriptor = $true
+        $root = Join-Path $testRoot 'web-config-id'
+        Invoke-UniTrackDeployment -Apply -ReportRoot $root 6>$null
+        Assert-True ((Get-Report $root).status -ceq 'deployed') 'Legacy Web config identity was not accepted.'
     }
     Run-Test 'rollout failure stops forward deployment and restores reverse order' {
         Configure { $script:state.failRollout = 'equipment' }
