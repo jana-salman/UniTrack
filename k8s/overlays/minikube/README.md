@@ -1,5 +1,7 @@
 # UniTrack Minikube runtime configuration
 
+For operator-controlled local rollouts, see the [Step 4C.2 automation runbook](../../../docs/minikube-deployment-automation.md). The manual procedure below remains available for setup and recovery.
+
 This overlay pins Users, Equipment, and Loans to the private GHCR digests
 listed in `kustomization.yaml` for the `unitrack` namespace. These images came
 from source revision `6fd621a08dd1aa2d7226afb254410fe4d3853ccd` in

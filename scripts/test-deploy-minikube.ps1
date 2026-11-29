@@ -1,0 +1,567 @@
+$ErrorActionPreference = 'Stop'
+$module = Import-Module (Join-Path $PSScriptRoot 'MinikubeDeployment.psm1') -Force -PassThru
+$testRoot = Join-Path ([IO.Path]::GetTempPath()) ('unitrack-deploy-tests-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory $testRoot | Out-Null
+$oldUrl = $env:NEXT_PUBLIC_SUPABASE_URL
+$oldKey = $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY
+$passed = 0
+$failed = 0
+
+& $module {
+    $script:realTool = (Get-Item Function:Invoke-Tool).ScriptBlock
+
+    function script:New-Labels($Name, $Revision) {
+        @{
+            'org.opencontainers.image.source' = 'https://github.com/jana-salman/UniTrack'
+            'org.opencontainers.image.revision' = $Revision
+            'org.opencontainers.image.title' = "UniTrack $Name"
+        }
+    }
+
+    function script:Runtime($Image) {
+        $hash = [Security.Cryptography.SHA256]::Create()
+        try { $id = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($Image))).Replace('-', '').ToLowerInvariant() }
+        finally { $hash.Dispose() }
+        @{ id = "sha256:$id"; repoDigests = @($Image | Where-Object { $_ -match '@sha256:' }) }
+    }
+
+    function script:Image-Archive($Reference) {
+        $config = @{ digest = (Runtime $Reference).id }
+        $manifestType = 'application/vnd.oci.image.manifest.v1+json'
+        if ($Reference -match '@sha256:') {
+            $digest = ($Reference -split '@')[1]
+            return @{
+                descriptor = @{ digest = $digest; mediaType = 'application/vnd.docker.distribution.manifest.v2+json' }
+                blobs = @{ $digest = @{ config = $config } }
+            }
+        }
+
+        $digest = (Runtime "$Reference index").id
+        $manifest = (Runtime "$Reference manifest").id
+        $attestation = (Runtime "$Reference attestation").id
+        $platforms = @(
+            @{ digest = $manifest; mediaType = $manifestType; platform = @{ os = 'linux'; architecture = 'amd64' } }
+            @{ digest = $attestation; mediaType = $manifestType; platform = @{ os = 'unknown'; architecture = 'unknown' } }
+        )
+        @{
+            descriptor = @{ digest = $digest; mediaType = 'application/vnd.oci.image.index.v1+json' }
+            blobs = @{ $digest = @{ manifests = $platforms }; $manifest = @{ config = $config } }
+        }
+    }
+
+    function script:Json($Object) { ConvertTo-Json -InputObject $Object -Depth 25 -Compress }
+
+    function script:Get-CiMetadata($Path) {
+        if ($Path.EndsWith('/jobs')) {
+            return @{ jobs = @('Test, lint, type-check, and build', 'Publish users image', 'Publish equipment image',
+                'Publish loans image', 'Publish web image') | ForEach-Object { @{ name = $_; conclusion = 'success' } } }
+        }
+        @{
+            id = $script:approved.runId; head_sha = $(if ($script:state.wrongCiRevision) { 'a' * 40 } else { $script:approved.revision }); event = 'push'; head_branch = 'main'
+            repository = @{ full_name = $script:repository }; head_repository = @{ full_name = $script:repository }
+            path = '.github/workflows/unitrack-ci.yml'; conclusion = 'success'; run_attempt = 1
+        }
+    }
+
+    function script:Read-Host($Prompt) {
+        $script:state.prompted = $true
+        $script:state.answer
+    }
+
+    function script:Get-Command {
+        param($Name, $CommandType, $ErrorAction = 'Stop')
+        if ($script:state.missingTool -cne $Name) {
+            Microsoft.PowerShell.Core\Get-Command $Name -CommandType $CommandType -ErrorAction $ErrorAction
+        }
+    }
+
+    function script:Invoke-Tool {
+        param($Tool, [string[]]$Arguments, $Action, [int]$Seconds = 30, [string]$InputText)
+        $script:state.calls.Add("$Tool $($Arguments -join ' ')")
+        if ($Tool -eq 'git' -or ($Tool -eq 'kubectl' -and $Arguments[0] -eq 'kustomize') -or
+            ($Tool -eq 'tar' -and $Arguments[0] -eq '-xf')) {
+            return (& $script:realTool $Tool $Arguments $Action $Seconds $InputText)
+        }
+        if ($Tool -eq 'docker') {
+            $argsWithoutContext = $Arguments[2..($Arguments.Count - 1)]
+            $reference = $Arguments[-1]
+            switch ($argsWithoutContext[0]) {
+                'context' { return 'npipe:////./pipe/fixture-docker' }
+                'info' { return 'io.containerd.snapshotter.v1' }
+                'buildx' {
+                    if ($script:state.noRegistry) { throw 'GHCR metadata failed (check approved read-only login).' }
+                    $name = [regex]::Match($reference, 'unitrack-(users|equipment|loans)').Groups[1].Value
+                    if ($argsWithoutContext[-2] -eq '{{.Manifest.Digest}}') {
+                        if ($script:state.registryMismatch) { return ('sha256:' + ('0' * 64)) }
+                        return ($script:approved.images.$name -split '@')[1]
+                    }
+                    $revision = $script:approved.revision
+                    if ($script:state.mixed -and $name -eq 'loans') { $revision = 'a' * 40 }
+                    return (Json @{ os = 'linux'; architecture = 'amd64'; config = @{ Labels = (New-Labels $name $revision) } })
+                }
+                'pull' { return '' }
+                'run' { if ($InputText -notmatch 'process.getuid') { throw 'Offline verifier missing.' }; return '' }
+                'build' { $script:state.web = $Arguments[-2]; return '' }
+                'image' {
+                    if ($argsWithoutContext[1] -eq 'save') { $script:state.saved = $reference; return '' }
+                    $name = [regex]::Match($reference, 'unitrack-(users|equipment|loans|web)').Groups[1].Value
+                    $revision = $script:approved.revision
+                    if ($script:state.localRevisionMismatch -ceq $name) { $revision = 'a' * 40 }
+                    $descriptor = (Image-Archive $reference).descriptor
+                    $id = $descriptor.digest
+                    if ($name -ceq 'web' -and $script:state.noWebDescriptor) {
+                        $descriptor = $null
+                        $id = (Runtime $reference).id
+                    }
+                    return (Json @(@{
+                        Os = 'linux'; Architecture = 'amd64'; Config = @{ Labels = (New-Labels $name $revision) }
+                        Id = $id; Descriptor = $descriptor; RepoDigests = @($reference)
+                    }))
+                }
+            }
+        }
+        if ($Tool -eq 'tar' -and $Arguments[0] -eq '-xOf') {
+            $archive = Image-Archive $script:state.saved
+            if ($Arguments[-1] -ceq 'index.json') {
+                if ($script:state.wrongArchiveDigest) { $archive.descriptor.digest = 'sha256:' + ('0' * 64) }
+                return (Json @{ manifests = @($archive.descriptor) })
+            }
+            $digest = 'sha256:' + ($Arguments[-1] -replace '^blobs/sha256/', '')
+            $blob = $archive.blobs[$digest]
+            if (-not $blob) { throw 'Unexpected archive blob requested.' }
+            if ($script:state.ambiguousPlatform -and $blob.manifests) {
+                $blob.manifests[1].platform = @{ os = 'linux'; architecture = 'amd64' }
+            }
+            return (Json $blob)
+        }
+        if ($Tool -eq 'minikube') {
+            if ($Arguments[-1] -eq 'cat /etc/machine-id') {
+                if ($script:state.wrongProfile) { return 'b' * 32 }
+                return 'a' * 32
+            }
+            if ($Arguments[-1] -match '^sudo crictl inspecti (.+)$') {
+                $ref = $Matches[1] -replace '^docker.io/library/', ''
+                if ($script:state.missingRollback -and $ref -eq 'unitrack-users:previous') {
+                    throw 'Previous image unavailable.'
+                }
+                $runtime = Runtime $ref
+                if ($script:state.configMismatch -and $ref -match "unitrack-$($script:state.configMismatch)[:@]" -and $ref -notmatch ':previous$') {
+                    $runtime.id = 'sha256:' + ('f' * 64)
+                }
+                return (Json @{ status = $runtime })
+            }
+            return ''
+        }
+        if ($Tool -ne 'kubectl') { throw "Unexpected fixture command: $Tool." }
+        if ($Arguments[0] -eq 'config') { return $script:state.context }
+        if ($Arguments[0] -cne '--context=minikube' -or $Arguments[1] -cne '--namespace=unitrack') {
+            throw 'Fixture observed unscoped Kubernetes command.'
+        }
+        $command = $Arguments[3]
+        $resource = $Arguments[4]
+        $name = ($Arguments -join ' ') -replace '^.*(?:deployment/|name=|pod/)(users|equipment|loans|web).*$', '$1'
+        switch ($command) {
+            'get' {
+                switch -Wildcard ($resource) {
+                    'namespace' { return (Json @{ metadata = @{ name = $script:state.namespace }; status = @{ phase = 'Active' } }) }
+                    'nodes' {
+                        return (Json @{ items = @(@{ status = @{
+                            conditions = @(@{ type = 'Ready'; status = 'True' })
+                            nodeInfo = @{ operatingSystem = 'linux'; architecture = 'amd64'; containerRuntimeVersion = 'containerd://fixture'; machineID = ('a' * 32) }
+                        } }) })
+                    }
+                    'deployment/*' { return (Json $script:state.deployments[$name]) }
+                    'replicasets' {
+                        $d = $script:state.deployments[$name]
+                        return (Json @{ items = @(@{ metadata = @{
+                            uid = "$name-rs"; annotations = $d.metadata.annotations
+                            ownerReferences = @(@{ controller = $true; uid = $d.metadata.uid })
+                        } }) })
+                    }
+                    'pods' {
+                        $d = $script:state.deployments[$name]
+                        $image = $d.spec.template.spec.containers[0].image
+                        $restarts = [int](($script:state.restart -eq $name -and $image -notmatch ':previous$') -or
+                            ($script:state.historicalRestart -eq $name -and $image -match ':previous$'))
+                        $ready = -not ($script:state.unready -eq $name -and $image -notmatch ':previous$')
+                        return (Json @{ items = @(@{
+                            metadata = @{ name = "$name-$($d.metadata.generation)-pod"; uid = "$name-$($d.metadata.generation)-pod"; ownerReferences = @(@{ controller = $true; uid = "$name-rs" }) }
+                            spec = @{ containers = @(@{ image = $image }) }
+                            status = @{ conditions = @(@{ type = 'Ready'; status = $(if ($ready) { 'True' } else { 'False' }) })
+                                containerStatuses = @(@{ name = 'app'; ready = $ready; restartCount = $restarts; imageID = (Runtime $image).id })
+                            }
+                        }) })
+                    }
+                    'events' {
+                        $warnings = @()
+                        $affectedPods = switch ($script:state.warningMode) {
+                            'outgoing' { if ($script:state.writes.Count -ge 1) { 'users-1-pod' } }
+                            'startup' { if ($script:state.writes.Count -ge 1) { 'users-2-pod' } }
+                            'rollback' { if ($script:state.writes.Count -ge 2) { 'users-1-pod'; 'users-3-pod' } }
+                        }
+                        foreach ($pod in $affectedPods) {
+                            $warnings += @{
+                                metadata = @{ uid = $pod; resourceVersion = '2' }
+                                reason = 'Unhealthy'; count = 1
+                                message = $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY
+                                involvedObject = @{ kind = 'Pod'; name = $pod }
+                            }
+                        }
+                        return (Json @{ items = $warnings })
+                    }
+                }
+            }
+            'rollout' {
+                $d = $script:state.deployments[$name]
+                if ($script:state.failRollout -eq $name -and $d.spec.template.spec.containers[0].image -notmatch ':previous$') {
+                    throw "Wait for $name rollout failed (exit 1)."
+                }
+                if ($script:state.timeout -eq $name -and $d.spec.template.spec.containers[0].image -notmatch ':previous$') {
+                    if ($Arguments -cnotcontains '--timeout=120s') { throw 'Missing rollout timeout.' }
+                    throw "Wait for $name rollout timed out."
+                }
+                return ''
+            }
+            'exec' {
+                if ($script:state.failRestore -eq $name -and $script:state.writes.Count -gt 2 -and
+                    $script:state.deployments[$name].spec.template.spec.containers[0].image -match ':previous$') {
+                    throw "Restored $name Pod /health failed."
+                }
+                if ($Arguments[8] -ceq 'node' -and $Arguments[9] -ceq '-e') {
+                    $script:state.probes[$Action] = $Arguments[10]
+                }
+                if ($script:state.noAuthRoute -and $Action -match 'route to isolated Auth') { throw 'Auth route unavailable.' }
+                return ''
+            }
+            'apply' {
+                if ($Arguments -cnotcontains '--dry-run=server') { throw 'Unexpected live apply.' }
+                $file = $Arguments[7]
+                $name = [IO.Path]::GetFileNameWithoutExtension($file)
+                $d = (Json $script:state.deployments[$name]) | ConvertFrom-Json
+                $imageLine = Get-Content -LiteralPath $file | Where-Object { $_ -match '^ +image: ' }
+                $d.spec.template.spec.containers[0].image = $imageLine.Trim().Substring(7)
+                if ($script:state.drift -eq $name) { $d.spec.replicas = 2 }
+                return (Json $d)
+            }
+            'patch' {
+                $patch = Get-Content -LiteralPath $Arguments[7] -Raw | ConvertFrom-Json
+                $d = (Json $script:state.deployments[$name]) | ConvertFrom-Json
+                if ($patch.Count -ne 4 -or $patch[0].value -cne $d.metadata.uid -or
+                    $patch[1].value -cne $d.metadata.resourceVersion -or
+                    $patch[2].value -cne $d.spec.template.spec.containers[0].image -or
+                    $patch[3].path -cne '/spec/template/spec/containers/0/image') {
+                    throw 'Patch compare-and-swap invariant failed.'
+                }
+                $d.spec.template.spec.containers[0].image = $patch[3].value
+                if ($Arguments -cnotcontains '--dry-run=server') {
+                    $script:state.writes.Add("$name $($patch[3].value)")
+                    $d.metadata.generation++
+                    $d.status.observedGeneration = $d.metadata.generation
+                    if ($script:state.failedCondition -eq $name) {
+                        $d.status.conditions[1].status = $(if ($patch[3].value -match ':previous$') { 'True' } else { 'False' })
+                    }
+                    if ($script:state.wrongReplicaCount -eq $name) {
+                        $d.status.readyReplicas = [int]($patch[3].value -match ':previous$')
+                    }
+                    $d.metadata.resourceVersion = [string]$d.metadata.generation
+                    $d.metadata.annotations.'deployment.kubernetes.io/revision' = [string]$d.metadata.generation
+                    $script:state.deployments[$name] = $d
+                }
+                return (Json $d)
+            }
+        }
+        throw "Unexpected fixture action: $Action."
+    }
+
+    function script:Reset-Fixture {
+        $script:approved = Read-Release (Join-Path $PSScriptRoot 'releases/step4c1.json')
+        $script:state = @{
+            context = 'minikube'; namespace = 'unitrack'; deployments = @{}; answer = 'DEPLOY minikube/unitrack'
+            calls = (New-Object 'Collections.Generic.List[string]'); writes = (New-Object 'Collections.Generic.List[string]')
+            prompted = $false; probes = @{}
+        }
+        foreach ($name in $script:services.Keys) {
+            $script:state.deployments[$name] = (Json @{
+                metadata = @{ uid = "$name-uid"; generation = 1; resourceVersion = '1'; annotations = @{ 'deployment.kubernetes.io/revision' = '1' } }
+                status = @{
+                    observedGeneration = 1; replicas = 1; updatedReplicas = 1; readyReplicas = 1; availableReplicas = 1
+                    conditions = @(@{ type = 'Available'; status = 'True' }, @{ type = 'Progressing'; status = 'True' })
+                }
+                spec = @{ replicas = 1; template = @{ spec = @{ containers = @(@{ name = 'app'; image = "unitrack-$($name):previous"; imagePullPolicy = 'Never' }) } } }
+            }) | ConvertFrom-Json
+        }
+        $env:NEXT_PUBLIC_SUPABASE_URL = 'http://isolated-auth.test:54321'
+        $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_fixture_canary'
+    }
+}
+
+function Run-Test($Name, [scriptblock]$Check) {
+    try {
+        & $module { Reset-Fixture }
+        & $Check
+        $script:passed++
+        Write-Host "PASS $Name"
+    } catch {
+        $script:failed++
+        Write-Host "FAIL $Name -- $($_.Exception.Message) $($_.ScriptStackTrace)"
+    }
+}
+
+function Assert-True($Condition, $Message) {
+    if (-not $Condition) { throw $Message }
+}
+
+function Expect-Error([scriptblock]$Call, $Pattern) {
+    try { & $Call } catch {
+        Assert-True ($_.Exception.Message -match $Pattern) "Expected $Pattern, received $($_.Exception.Message)"
+        return
+    }
+    throw "Expected an error matching $Pattern."
+}
+
+function Get-State { & $module { $script:state } }
+function Configure([scriptblock]$Change) { & $module $Change }
+function Get-Report($Root) { Get-ChildItem -LiteralPath $Root -Filter deployment.json -Recurse | Get-Content -Raw | ConvertFrom-Json }
+
+try {
+    Run-Test 'default dry run only renders, inspects, and simulates patches' {
+        $output = Invoke-UniTrackDeployment 6>&1 | Out-String
+        $state = Get-State
+        Assert-True ($output -match 'Dry run passed' -and -not $state.prompted -and $state.writes.Count -eq 0) 'Dry run changed state or requested authorization.'
+        Assert-True (-not ($state.calls -match '^docker .* (pull|build|run) |^minikube .* (cp|image load) ')) 'Dry run performed an image mutation.'
+        Assert-True (@($state.calls -match 'patch .*--dry-run=server').Count -eq 4) 'Expected four safe patch validations.'
+    }
+    Run-Test 'generated Pod health and Auth probes pass node --check' {
+        $node = Get-Command node -CommandType Application | Select-Object -First 1
+        Invoke-UniTrackDeployment 6>$null
+        $probes = (Get-State).probes
+        foreach ($probe in @('users Pod /health', 'equipment Pod /health', 'loans Pod /health',
+                'web Pod /health', 'Check Web Pod route to isolated Auth')) {
+            Assert-True ($probes.ContainsKey($probe) -and $probes[$probe]) "No generated JavaScript captured for $probe."
+            $probes[$probe] | & $node.Source --check -
+            Assert-True ($LASTEXITCODE -eq 0) "Node rejected the generated JavaScript for $probe."
+        }
+    }
+    Run-Test 'Apply needs exact authorization' {
+        Configure { $script:state.answer = 'yes' }
+        Expect-Error { Invoke-UniTrackDeployment -Apply } 'authorization was not given'
+        $state = Get-State
+        Assert-True ($state.prompted -and $state.writes.Count -eq 0 -and -not ($state.calls -match '^docker .* pull ')) 'Unauthorized Apply was not read-only.'
+    }
+    Run-Test 'wrong context is rejected' {
+        Configure { $script:state.context = 'other' }
+        Expect-Error { Invoke-UniTrackDeployment } 'Select the minikube'
+    }
+    Run-Test 'wrong namespace argument is rejected' {
+        Expect-Error { Invoke-UniTrackDeployment -Namespace other } 'Only the unitrack namespace'
+    }
+    Run-Test 'unexpected live namespace is rejected' {
+        Configure { $script:state.namespace = 'other' }
+        Expect-Error { Invoke-UniTrackDeployment } 'active unitrack namespace'
+    }
+    Run-Test 'wrong Minikube profile node is rejected' {
+        Configure { $script:state.wrongProfile = $true }
+        Expect-Error { Invoke-UniTrackDeployment } 'does not match the local minikube profile'
+    }
+    Run-Test 'missing required tool is reported' {
+        Configure { $script:state.missingTool = 'docker' }
+        Expect-Error { Invoke-UniTrackDeployment } 'Missing required tools: docker'
+    }
+    Run-Test 'missing release file is rejected' {
+        Expect-Error { Invoke-UniTrackDeployment -ReleasePath (Join-Path $testRoot 'missing.json') } 'metadata is missing'
+    }
+    foreach ($variant in @('invalid digest', 'mutable reference', 'incomplete image set')) {
+        Run-Test "$variant is rejected" {
+            $release = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'releases/step4c1.json') -Raw | ConvertFrom-Json
+            switch ($variant) {
+                'invalid digest' { $release.images.users = 'ghcr.io/jana-salman/unitrack-users@sha256:123' }
+                'mutable reference' { $release.images.users = 'ghcr.io/jana-salman/unitrack-users:latest' }
+                'incomplete image set' { $release.images.PSObject.Properties.Remove('users') }
+            }
+            $file = Join-Path $testRoot 'invalid.json'
+            $release | ConvertTo-Json | Set-Content -LiteralPath $file
+            Expect-Error { Invoke-UniTrackDeployment -ReleasePath $file } 'exact digest|exactly the three'
+        }
+    }
+    Run-Test 'mixed OCI source revisions fail preflight' {
+        Configure { $script:state.mixed = $true }
+        Expect-Error { Invoke-UniTrackDeployment -Apply } 'revision or target mismatch for loans'
+        Assert-True ((Get-State).writes.Count -eq 0) 'Mixed release changed a Deployment.'
+    }
+    Run-Test 'CI run from another revision is rejected' {
+        Configure { $script:state.wrongCiRevision = $true }
+        Expect-Error { Invoke-UniTrackDeployment -Apply } 'not a successful UniTrack main release'
+        Assert-True (-not (Get-State).prompted) 'CI revision mismatch reached Apply.'
+    }
+    Run-Test 'CI version tag must resolve to the approved digest' {
+        Configure { $script:state.registryMismatch = $true }
+        Expect-Error { Invoke-UniTrackDeployment -Apply } 'version tag and approved digest differ'
+    }
+    Run-Test 'missing registry authentication fails before any mutation' {
+        Configure { $script:state.noRegistry = $true }
+        Expect-Error { Invoke-UniTrackDeployment -Apply } 'read-only login'
+        Assert-True ((Get-State).writes.Count -eq 0 -and -not (Get-State).prompted) 'Registry failure reached Apply.'
+    }
+    Run-Test 'missing Web Auth settings fail preflight' {
+        $env:NEXT_PUBLIC_SUPABASE_URL = ''
+        Expect-Error { Invoke-UniTrackDeployment -Apply } 'NEXT_PUBLIC_SUPABASE_URL'
+        Assert-True (-not (Get-State).prompted) 'Auth validation reached authorization.'
+    }
+    Run-Test 'a non-publishable Auth key is rejected without printing it' {
+        $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = 'sb_secret_fixture_never_log'
+        $message = try { Invoke-UniTrackDeployment -Apply 6>$null; '' } catch { $_.Exception.Message }
+        Assert-True ($message -match 'publishable key or legacy anon key' -and $message -notmatch 'fixture_never_log') 'Auth key validation leaked input or accepted a secret.'
+    }
+    Run-Test 'missing rollback image fails before authorization' {
+        Configure { $script:state.missingRollback = $true }
+        Expect-Error { Invoke-UniTrackDeployment -Apply } 'Previous image unavailable'
+        Assert-True (-not (Get-State).prompted) 'Rollback verification happened after authorization.'
+    }
+    Run-Test 'overlay drift fails before authorization' {
+        Configure { $script:state.drift = 'equipment' }
+        Expect-Error { Invoke-UniTrackDeployment -Apply } 'overlay differs from the live spec'
+    }
+    Run-Test 'Web Pod Auth reachability is required' {
+        Configure { $script:state.noAuthRoute = $true }
+        Expect-Error { Invoke-UniTrackDeployment -Apply } 'Auth route unavailable'
+    }
+    Run-Test 'Apply verifies archive platform configs and deploys in order' {
+        $root = Join-Path $testRoot 'success'
+        $output = Invoke-UniTrackDeployment -Apply -ReportRoot $root 6>&1 | Out-String
+        $state = Get-State
+        $report = Get-Report $root
+        Assert-True ((($state.writes -replace ' .*') -join ',') -ceq 'users,equipment,loans,web') 'Wrong deployment order.'
+        Assert-True ($report.status -eq 'deployed' -and $report.rollout.web.image -eq $state.web) 'Successful rollout was not recorded.'
+        Assert-True (-not (($output + (ConvertTo-Json $report -Depth 12) + ($state.calls -join ' ')) -match 'sb_publishable_fixture_canary')) 'Credential canary was exposed.'
+    }
+    foreach ($target in @('users', 'web')) {
+        Run-Test "$target config digest mismatch stops before any Deployment patch" {
+            $state = Get-State
+            $state.configMismatch = $target
+            $root = Join-Path $testRoot "$target-config-mismatch"
+            Expect-Error { Invoke-UniTrackDeployment -Apply -ReportRoot $root } 'failed-before-patch'
+            $report = Get-Report $root
+            Assert-True ($state.writes.Count -eq 0 -and $report.failure -match "Imported $target image config differs") 'Wrong config digest was accepted.'
+        }
+
+        Run-Test "$target locally inspected image from an incorrect revision fails" {
+            $state = Get-State
+            $state.localRevisionMismatch = $target
+            $root = Join-Path $testRoot "$target-source-mismatch"
+            Expect-Error { Invoke-UniTrackDeployment -Apply -ReportRoot $root } 'failed-before-patch'
+            $report = Get-Report $root
+            Assert-True ($state.writes.Count -eq 0 -and $report.failure -match "revision or target mismatch for $target") 'Wrong local source revision was accepted.'
+        }
+    }
+    Run-Test 'backend archive must contain the approved manifest digest' {
+        $state = Get-State
+        $state.wrongArchiveDigest = $true
+        $root = Join-Path $testRoot 'wrong-archive-digest'
+        Expect-Error { Invoke-UniTrackDeployment -Apply -ReportRoot $root } 'failed-before-patch'
+        $report = Get-Report $root
+        Assert-True ($state.writes.Count -eq 0 -and $report.failure -match 'unique users image at the expected digest') 'Wrong archive manifest digest was accepted.'
+        Assert-True (-not ($state.calls -match '^minikube .*images import')) 'Unapproved archive was imported.'
+    }
+    Run-Test 'Web archive with ambiguous linux/amd64 manifests is rejected' {
+        $state = Get-State
+        $state.ambiguousPlatform = $true
+        $root = Join-Path $testRoot 'ambiguous-web-platform'
+        Expect-Error { Invoke-UniTrackDeployment -Apply -ReportRoot $root } 'failed-before-patch'
+        $report = Get-Report $root
+        Assert-True ($state.writes.Count -eq 0 -and $report.failure -match 'Expected one linux/amd64 manifest') 'Ambiguous Web archive was accepted.'
+        Assert-True (-not ($state.calls -match '^minikube .*image load')) 'Ambiguous Web archive was loaded.'
+    }
+    Run-Test 'Web config identity is verified when Docker reports no descriptor' {
+        $state = Get-State
+        $state.noWebDescriptor = $true
+        $root = Join-Path $testRoot 'web-config-id'
+        Invoke-UniTrackDeployment -Apply -ReportRoot $root 6>$null
+        Assert-True ((Get-Report $root).status -ceq 'deployed') 'Legacy Web config identity was not accepted.'
+    }
+    Run-Test 'rollout failure stops forward deployment and restores reverse order' {
+        Configure { $script:state.failRollout = 'equipment' }
+        $root = Join-Path $testRoot 'rollback'
+        Expect-Error { Invoke-UniTrackDeployment -Apply -ReportRoot $root } 'rolled-back'
+        $state = Get-State
+        $report = Get-Report $root
+        Assert-True ((($state.writes -replace ' .*') -join ',') -ceq 'users,equipment,equipment,users') 'Wrong rollback order or subsequent service was deployed.'
+        Assert-True ($report.rollback.users.image -ceq 'unitrack-users:previous' -and
+            $report.rollback.equipment.image -ceq 'unitrack-equipment:previous') 'Rollback did not verify the correct images.'
+    }
+    Run-Test 'rollback verification failure is recorded and remaining restores continue' {
+        Configure { $script:state.failRollout = 'equipment'; $script:state.failRestore = 'equipment' }
+        $root = Join-Path $testRoot 'failed-rollback'
+        Expect-Error { Invoke-UniTrackDeployment -Apply -ReportRoot $root } 'rollback-incomplete'
+        $report = Get-Report $root
+        Assert-True ($report.rollback.equipment.error -match 'Pod /health failed' -and $report.rollback.users.image) 'Incomplete recovery was not recorded.'
+    }
+    Run-Test 'warning from an outgoing Pod is retained without failing the rollout' {
+        Configure { $script:state.warningMode = 'outgoing' }
+        $root = Join-Path $testRoot 'outgoing-warning'
+        Invoke-UniTrackDeployment -Apply -ReportRoot $root
+        $report = Get-Report $root
+        Assert-True ($report.status -eq 'deployed' -and $report.warnings.rollout.users.events[0].name -ceq 'users-1-pod') 'Outgoing warning caused failure or was lost.'
+    }
+    Run-Test 'temporary startup warning followed by healthy readiness is diagnostic' {
+        Configure { $script:state.warningMode = 'startup' }
+        $root = Join-Path $testRoot 'startup-warning'
+        Invoke-UniTrackDeployment -Apply -ReportRoot $root
+        $report = Get-Report $root
+        Assert-True ($report.status -eq 'deployed' -and $report.warnings.rollout.users.events[0].name -ceq 'users-2-pod' -and
+            $report.warnings.rollout.users.events[0].reason -ceq 'Unhealthy' -and
+            (ConvertTo-Json $report -Depth 12) -notmatch 'fixture_canary') 'Startup warning caused failure, was lost, or leaked the message.'
+    }
+    Run-Test 'persistent Pod readiness failure rolls back even if rollout status succeeds' {
+        Configure { $script:state.unready = 'users'; $script:state.warningMode = 'startup' }
+        $root = Join-Path $testRoot 'unready'
+        Expect-Error { Invoke-UniTrackDeployment -Apply -ReportRoot $root } 'rolled-back'
+        $report = Get-Report $root
+        Assert-True ($report.failure -match 'Pod readiness' -and $report.warnings.rollout.users.events[0].reason -eq 'Unhealthy' -and
+            -not $report.rollout.equipment) 'Readiness failure did not stop rollout or retain diagnostics.'
+    }
+    Run-Test 'rollout timeout stops subsequent deployments' {
+        Configure { $script:state.timeout = 'users' }
+        $root = Join-Path $testRoot 'timeout'
+        Expect-Error { Invoke-UniTrackDeployment -Apply -ReportRoot $root } 'rolled-back'
+        $report = Get-Report $root
+        Assert-True ($report.failure -match 'rollout timed out' -and -not $report.rollout.equipment) 'Timeout did not stop rollout.'
+    }
+    Run-Test 'rollback with historical and startup warnings verifies prior readiness and health' {
+        Configure { $script:state.failRollout = 'users'; $script:state.warningMode = 'rollback' }
+        $root = Join-Path $testRoot 'rollback-warnings'
+        Expect-Error { Invoke-UniTrackDeployment -Apply -ReportRoot $root } 'rolled-back'
+        $report = Get-Report $root
+        Assert-True ($report.rollback.users.image -ceq 'unitrack-users:previous' -and $report.rollback.users.replicas -eq 1 -and
+            ($report.warnings.rollback.users.events.name -join ',') -ceq 'users-1-pod,users-3-pod') 'Verified rollback or its warnings were not recorded.'
+    }
+    foreach ($scenario in @('failedCondition', 'wrongReplicaCount')) {
+        Run-Test "Deployment verification rejects $scenario" {
+            & $module { param($key) $script:state[$key] = 'users' } $scenario
+            $root = Join-Path $testRoot $scenario
+            Expect-Error { Invoke-UniTrackDeployment -Apply -ReportRoot $root } 'rolled-back'
+            Assert-True ((Get-Report $root).failure -match 'conditions or replica counts') 'Invalid Deployment status was accepted.'
+        }
+    }
+    Run-Test 'stable historical restarts do not block the dry run' {
+        Configure { $script:state.historicalRestart = 'users' }
+        $output = Invoke-UniTrackDeployment 6>&1 | Out-String
+        Assert-True ($output -match 'Dry run passed') 'Historical restarts blocked a healthy preflight.'
+    }
+    Run-Test 'unexpected container restarts fail rollout' {
+        Configure { $script:state.restart = 'users' }
+        $root = Join-Path $testRoot 'restart'
+        Expect-Error { Invoke-UniTrackDeployment -Apply -ReportRoot $root } 'rolled-back'
+        Assert-True ((Get-Report $root).failure -match 'restart verification failed') 'Restart failure was not recorded.'
+    }
+} finally {
+    $env:NEXT_PUBLIC_SUPABASE_URL = $oldUrl
+    $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = $oldKey
+    Remove-Module $module
+    $resolved = (Resolve-Path -LiteralPath $testRoot).ProviderPath
+    if ($resolved -eq [IO.Path]::GetFullPath($testRoot) -and
+        [IO.Path]::GetDirectoryName($resolved) -eq [IO.Path]::GetTempPath().TrimEnd([IO.Path]::DirectorySeparatorChar)) {
+        Remove-Item -LiteralPath $resolved -Recurse -Force
+    }
+}
+Write-Host "Deployment tests: $passed passed, $failed failed, 0 skipped."
+if ($failed) { exit 1 }
