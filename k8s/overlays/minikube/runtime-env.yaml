@@ -7,6 +7,12 @@ spec:
     spec:
       containers:
         - name: app
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
           env:
             - name: ALLOWED_EMAIL_DOMAINS
               valueFrom:
@@ -64,3 +70,8 @@ spec:
                   name: unitrack-loans-db
                   key: DATABASE_URL
                   optional: false
+            - name: LOANS_DATABASE_SESSION_AFFINITY
+              valueFrom:
+                configMapKeyRef:
+                  name: unitrack-minikube-config
+                  key: LOANS_DATABASE_SESSION_AFFINITY

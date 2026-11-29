@@ -11,10 +11,17 @@ and a Web image built for it.
 
 The base generates `unitrack-service-urls` with the stable same-namespace
 Service origins. The overlay generates `unitrack-minikube-config` with the
-allowed Web email domains.
+allowed Web email domains and the Loans session-affinity acknowledgement.
 Kustomize appends a content hash to each generated ConfigMap's name and updates
 the `configMapKeyRef` references in the Pod templates. Containers receive the
 selected keys as environment variables at startup.
+
+Step 3B verified `LOANS_DATABASE_SESSION_AFFINITY=confirmed` for the direct
+connection to the disposable Docker database through
+`host.minikube.internal:55433`. Reverify the connection mode and advisory lock
+behavior if the database endpoint changes. Return holds a PostgreSQL session
+advisory lock across commits. A transaction-mode pooler cannot provide the
+required session continuity.
 
 The following Secrets must be provisioned separately in namespace `unitrack`
 through an approved local secret-handling method.
@@ -24,7 +31,7 @@ through an approved local secret-handling method.
 | `unitrack-internal-auth` | `INTERNAL_JWT_SECRET` | Web, Users, Equipment, Loans | Shared signing and verification of internal request tokens |
 | `unitrack-users-db` | `DATABASE_URL` | Users | Restricted Users database login |
 | `unitrack-equipment-db` | `DATABASE_URL` | Equipment | Restricted Equipment database login |
-| `unitrack-loans-db` | `DATABASE_URL` | Loans | Restricted Loans database login |
+| `unitrack-loans-db` | `DATABASE_URL` | Loans | Restricted Loans database login with session affinity |
 
 Each `secretKeyRef` is required. Kubernetes cannot start the corresponding
 container if the Secret or key is missing. A present key can still contain an
@@ -78,9 +85,15 @@ kubectl kustomize k8s/overlays/minikube
 kubectl --context=minikube apply --dry-run=server --validate=strict -k k8s/overlays/minikube
 ```
 
-## Dependency verification
+## Rollout and readiness
 
-`/health` serves startup and liveness probes for the application process.
+`/health` stays configuration-free and serves startup and liveness probes.
+Web also uses it for process readiness. The three backends have a separate
+readiness probe in `backend-readiness.yaml` that uses the injected database
+URL and runs a bounded `SELECT 1`. A failed probe removes that Pod from Service
+traffic without restarting it. Rolling updates allow one extra Pod, zero
+unavailable replicas, and wait for the replacement to stay ready for five
+seconds before considering it available.
 
 Required Secret keys are an initial configuration gate. Use the following
 checks to validate more than connection readiness in an approved test

@@ -9,9 +9,17 @@ configMapGenerator:
   - name: unitrack-minikube-config
     literals:
       - ALLOWED_EMAIL_DOMAINS=mail.aub.edu,aub.edu.lb
+      # Verified against the disposable Docker PostgreSQL route in Step 3B.
+      - LOANS_DATABASE_SESSION_AFFINITY=confirmed
 
 patches:
   - path: runtime-env.yaml
+  - path: backend-readiness.yaml
+    target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: users|equipment|loans
   - target:
       group: apps
       version: v1
@@ -22,6 +30,12 @@ patches:
       metadata:
         name: runtime-defaults
       spec:
+        minReadySeconds: 5
+        strategy:
+          type: RollingUpdate
+          rollingUpdate:
+            maxUnavailable: 0
+            maxSurge: 1
         template:
           spec:
             containers:
