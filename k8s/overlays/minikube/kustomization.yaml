@@ -7,7 +7,9 @@ resources:
 
 images:
   - name: unitrack-web
-    newTag: local-auth-step3d-origin
+    newTag: local-auth-step3e-reservations
+  - name: unitrack-loans
+    newTag: step3e-reservations
 
 configMapGenerator:
   - name: unitrack-minikube-config

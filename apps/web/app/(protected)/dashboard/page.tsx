@@ -1,6 +1,7 @@
 import { roleLabel } from "@/lib/auth/model";
 import { requirePageProfile } from "@/lib/auth/authorization";
-import { Suspense } from "react";
+import { Fragment, Suspense } from "react";
+import MyReservations from "./my-reservations";
 import ReturnProblems from "./return-problems";
 
 const roleContent = {
@@ -55,7 +56,12 @@ async function DashboardContent()  {
           </p>
         </article>
       </section>
-      {profile.role === "student" && <ReturnProblems key={profile.id + ":" + profile.lab_id} />}
+      {profile.role === "student" && (
+        <Fragment key={profile.id + ":" + profile.lab_id}>
+          <MyReservations />
+          <ReturnProblems />
+        </Fragment>
+      )}
     </main>
   );
 }
