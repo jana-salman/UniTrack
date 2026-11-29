@@ -1,0 +1,71 @@
+name: UniTrack CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Test, lint, type-check, and build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js and cache npm downloads
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          # Match the Node.js version in the root Dockerfile.
+          node-version: "24.22.3"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Build shared packages
+        run: npm run build:packages
+
+      - name: Run workspace tests
+        env:
+          # The PostgreSQL integration suites opt in through this variable.
+          UNITRACK_TEST_DATABASE_URL: ""
+        run: npm run test --workspaces --if-present
+
+      - name: Lint workspaces
+        run: npm run lint
+
+      - name: Generate Next.js route types
+        run: npm run typegen
+
+      - name: Type-check workspaces
+        run: npm run typecheck --workspaces --if-present
+
+      - name: Build Web
+        # The existing next/font/google setup downloads public Geist font assets.
+        env:
+          # Compilation-only public placeholders. The .invalid host cannot resolve.
+          NEXT_PUBLIC_SUPABASE_URL: https://unitrack-ci.invalid
+          NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: unitrack-ci-public-placeholder
+        run: npm run build --workspace=@unitrack/web
+
+      - name: Build Users
+        run: npm run build --workspace=@unitrack/users
+
+      - name: Build Equipment
+        run: npm run build --workspace=@unitrack/equipment
+
+      - name: Build Loans
+        run: npm run build --workspace=@unitrack/loans
