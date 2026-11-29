@@ -1,0 +1,593 @@
+$script:services = [ordered]@{ users = 3001; equipment = 3002; loans = 3003; web = 3000 }
+$script:repository = 'jana-salman/UniTrack'
+$script:root = Split-Path -Parent $PSScriptRoot
+$script:utf8 = New-Object System.Text.UTF8Encoding($false)
+
+function Write-Text($Path, $Content) {
+    [IO.File]::WriteAllText($Path, $Content, $script:utf8)
+}
+
+function Invoke-Tool {
+    param($Tool, [string[]]$Arguments, $Action, [int]$Seconds = 30, [string]$InputText)
+    # Quote argv for ProcessStartInfo on Windows PowerShell 5.1.
+    $quoted = foreach ($argument in $Arguments) {
+        '"' + (($argument -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"'
+    }
+    $start = New-Object Diagnostics.ProcessStartInfo
+    $start.FileName = (Get-Command $Tool -CommandType Application | Select-Object -First 1).Source
+    $start.Arguments = $quoted -join ' '
+    $start.WorkingDirectory = $script:root
+    $start.UseShellExecute = $false
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.RedirectStandardInput = $true
+    $start.StandardOutputEncoding = $script:utf8
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if ($InputText) {
+            $write = $process.StandardInput.WriteAsync($InputText)
+            if (-not $write.Wait($Seconds * 1000)) { throw "$Action timed out." }
+        }
+        $process.StandardInput.Close()
+        if (-not $process.WaitForExit($Seconds * 1000)) { throw "$Action timed out." }
+        if ($process.ExitCode -ne 0) { throw "$Action failed (exit $($process.ExitCode))." }
+        if (-not $stdout.Wait(5000) -or -not $stderr.Wait(5000)) { throw "$Action output timed out." }
+        # Native output is never forwarded to the operator or report.
+        $stdout.Result.Trim()
+    } finally {
+        if (-not $process.HasExited) { $process.Kill() }
+        $process.Dispose()
+    }
+}
+
+function Invoke-Kube([string[]]$Arguments, $Action, [int]$Seconds = 30) {
+    Invoke-Tool kubectl (@('--context=minikube', '--namespace=unitrack', "--request-timeout=$($Seconds)s") + $Arguments) $Action ($Seconds + 5)
+}
+
+function Invoke-Node($Command, $Action, [int]$Seconds = 30) {
+    Invoke-Tool minikube @('-p', 'minikube', 'ssh', '--', $Command) $Action $Seconds
+}
+
+function Invoke-Docker([string[]]$Arguments, $Action, [int]$Seconds = 30, [string]$InputText) {
+    Invoke-Tool docker (@('--context', $DockerContext) + $Arguments) $Action $Seconds $InputText
+}
+
+function Read-Release($Path) {
+    try { $release = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json }
+    catch { throw 'Release metadata is missing or invalid JSON.' }
+    if ($release.revision -isnot [string] -or $release.revision -cnotmatch '^[a-f0-9]{40}$' -or
+        [string]$release.runId -cnotmatch '^[1-9][0-9]{0,19}$' -or
+        [string]$release.attempt -cnotmatch '^[1-9][0-9]{0,5}$') {
+        throw 'Release metadata requires a full revision, CI run ID and run attempt.'
+    }
+    if (@($release.images.PSObject.Properties.Name).Count -ne 3) {
+        throw 'Release metadata must contain exactly the three backend images.'
+    }
+    foreach ($name in @('users', 'equipment', 'loans')) {
+        if ($release.images.$name -isnot [string] -or
+            $release.images.$name -cnotmatch "^ghcr\.io/jana-salman/unitrack-$name@sha256:[a-f0-9]{64}$") {
+            throw "Release image for $name must be an exact digest in the approved GHCR package."
+        }
+    }
+    return $release
+}
+
+function Get-CiMetadata($Path) {
+    $uri = "https://api.github.com/repos/$script:repository/actions/$Path"
+    Invoke-Tool curl @('--disable', '--fail', '--silent', '--show-error', '--compressed', '--max-time', '25',
+        '--header', 'Accept: application/vnd.github+json', '--user-agent', 'UniTrack-Minikube-Deploy', $uri) 'Read GitHub Actions metadata (check connectivity and API access)' |
+        ConvertFrom-Json
+}
+
+function Assert-CiRelease($Release) {
+    $base = "runs/$($Release.runId)/attempts/$($Release.attempt)"
+    $run = Get-CiMetadata $base
+    if ($run.head_sha -cne $Release.revision -or $run.event -cne 'push' -or
+        $run.head_branch -cne 'main' -or $run.repository.full_name -ine $script:repository -or
+        $run.head_repository.full_name -ine $script:repository -or
+        $run.path -cne '.github/workflows/unitrack-ci.yml' -or $run.conclusion -cne 'success' -or
+        [string]$run.id -ne [string]$Release.runId -or $run.run_attempt -ne $Release.attempt) {
+        throw 'The selected CI attempt is not a successful UniTrack main release for the requested revision.'
+    }
+    $jobs = (Get-CiMetadata "$base/jobs").jobs
+    foreach ($jobName in @('Test, lint, type-check, and build', 'Publish users image',
+            'Publish equipment image', 'Publish loans image', 'Publish web image')) {
+        if (@($jobs | Where-Object { $_.name -ceq $jobName -and $_.conclusion -ceq 'success' }).Count -ne 1) {
+            throw "Required CI job did not succeed in the selected attempt: $jobName."
+        }
+    }
+}
+
+function Assert-ImageLabels($Labels, $Revision, $Name) {
+    if ($Labels.'org.opencontainers.image.source' -cne "https://github.com/$script:repository" -or
+        $Labels.'org.opencontainers.image.revision' -cne $Revision -or
+        $Labels.'org.opencontainers.image.title' -cne "UniTrack $Name") {
+        throw "OCI source, revision or target mismatch for $Name."
+    }
+}
+
+function Assert-RegistryRelease($Release) {
+    foreach ($name in @('users', 'equipment', 'loans')) {
+        $reference = $Release.images.$name
+        $package, $digest = $reference -split '@', 2
+        $tag = "$($package):sha-$($Release.revision)-run-$($Release.runId)-$($Release.attempt)"
+        $published = Invoke-Docker @('buildx', 'imagetools', 'inspect', '--format', '{{.Manifest.Digest}}', $tag) "GHCR metadata for $name (check approved read-only login)"
+        if ($published -cne $digest) { throw "CI version tag and approved digest differ for $name." }
+        $config = Invoke-Docker @('buildx', 'imagetools', 'inspect', '--format', '{{json .Image}}', $reference) "Exact GHCR digest metadata for $name (check approved read-only login)" | ConvertFrom-Json
+        if ($config.os -cne 'linux' -or $config.architecture -cne 'amd64') {
+            throw "Expected a single linux/amd64 image for $name."
+        }
+        Assert-ImageLabels $config.config.Labels $Release.revision $name
+    }
+}
+
+function Assert-Target {
+    if ((Invoke-Tool kubectl @('config', 'current-context') 'Read current Kubernetes context') -cne 'minikube') {
+        throw 'Select the minikube Kubernetes context before running this script.'
+    }
+    $ns = Invoke-Kube @('get', 'namespace', 'unitrack', '-o', 'json') 'Read unitrack namespace' | ConvertFrom-Json
+    if ($ns.metadata.name -cne 'unitrack' -or $ns.status.phase -cne 'Active') {
+        throw 'Expected an active unitrack namespace.'
+    }
+    $nodes = Invoke-Kube @('get', 'nodes', '-o', 'json') 'Read Minikube node' | ConvertFrom-Json
+    $node = @($nodes.items)[0]
+    if ($nodes.items.Count -ne 1 -or $node.status.nodeInfo.operatingSystem -cne 'linux' -or
+        $node.status.nodeInfo.architecture -cne 'amd64' -or $node.status.nodeInfo.containerRuntimeVersion -cnotmatch '^containerd://' -or
+        @($node.status.conditions | Where-Object { $_.type -eq 'Ready' -and $_.status -eq 'True' }).Count -ne 1) {
+        throw 'Expected one Ready linux/amd64 Minikube node using containerd.'
+    }
+    $machineId = Invoke-Node 'cat /etc/machine-id' 'Read Minikube profile node identity'
+    if ($machineId -cnotmatch '^[a-f0-9]{32}$' -or $machineId -cne $node.status.nodeInfo.machineID) {
+        throw 'The Kubernetes node does not match the local minikube profile.'
+    }
+}
+
+function Assert-AuthConfiguration {
+    $url = $null
+    if ([string]::IsNullOrWhiteSpace($env:NEXT_PUBLIC_SUPABASE_URL) -or
+        -not [Uri]::TryCreate([string]$env:NEXT_PUBLIC_SUPABASE_URL, [UriKind]::Absolute, [ref]$url) -or
+        $url.Scheme -notin @('http', 'https') -or $url.UserInfo -or $url.Query -or $url.Fragment -or
+        $url.AbsolutePath -ne '/' -or $url.IsLoopback -or $url.Host -match '\.invalid$') {
+        throw 'Set NEXT_PUBLIC_SUPABASE_URL to the isolated Auth origin reachable from Minikube.'
+    }
+    $key = $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY
+    if ($key -cmatch '^sb_publishable_[A-Za-z0-9_-]+$') { return }
+    try {
+        if ($key -cnotmatch '^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$') { throw 'Invalid key' }
+        $payload = ($key.Split('.')[1]).Replace('-', '+').Replace('_', '/')
+        $payload = $payload.PadRight([int]([Math]::Ceiling($payload.Length / 4) * 4), '=')
+        $claims = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($payload)) | ConvertFrom-Json
+        if ($claims.role -cne 'anon') { throw 'Invalid role' }
+    } catch { throw 'Set NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY to a publishable key or legacy anon key.' }
+}
+
+function Get-Deployment($Name) {
+    Invoke-Kube @('get', "deployment/$Name", '-o', 'json') "Read $Name Deployment" | ConvertFrom-Json
+}
+
+function Get-App($Deployment) {
+    $containers = @($Deployment.spec.template.spec.containers)
+    if ($containers.Count -ne 1 -or $containers[0].name -cne 'app' -or
+        $containers[0].imagePullPolicy -cne 'Never' -or [int]$Deployment.spec.replicas -lt 1) {
+        throw 'Expected an existing Deployment with a single app container, replicas and imagePullPolicy Never.'
+    }
+    $containers[0]
+}
+
+function Get-RuntimeImage($Reference) {
+    # Validate before interpolating an argument into the node shell.
+    if ($Reference -cnotmatch '^[a-z0-9][a-z0-9._/:@-]{0,254}$') { throw 'Unexpected runtime image reference.' }
+    $image = Invoke-Node "sudo crictl inspecti $Reference" 'Resolve image in the Minikube runtime' | ConvertFrom-Json
+    if ($image.status.id -cnotmatch '^sha256:[a-f0-9]{64}$' -or
+        ($Reference -match '@sha256:' -and $Reference -cnotin $image.status.repoDigests)) {
+        throw 'Minikube runtime did not resolve the expected image identity.'
+    }
+    $image.status
+}
+
+function Get-Warnings($Name) {
+    $events = Invoke-Kube @('get', 'events', '--field-selector=type=Warning', '-o', 'json') 'Read warning events' | ConvertFrom-Json
+    $events.items | Where-Object {
+        ($_.involvedObject.kind -eq 'Deployment' -and $_.involvedObject.name -ceq $Name) -or
+        ($_.involvedObject.kind -in @('Pod', 'ReplicaSet') -and $_.involvedObject.name -clike "$Name-*")
+    }
+}
+
+function Assert-Rollout($Name, $Deployment, $Image, $Runtime, $WarningBaseline, $RestartBaseline) {
+    Invoke-Kube @('rollout', 'status', "deployment/$Name", "--timeout=$($RolloutSeconds)s") "Wait for $Name rollout" ($RolloutSeconds + 10) | Out-Null
+    $current = Get-Deployment $Name
+    if ($current.metadata.uid -cne $Deployment.metadata.uid -or (Get-App $current).image -cne $Image -or
+        -not (Test-SameSpec $Deployment $current $Image)) {
+        throw "$Name Deployment changed unexpectedly."
+    }
+    $label = "app.kubernetes.io/name=$Name"
+    $sets = Invoke-Kube @('get', 'replicasets', '-l', $label, '-o', 'json') "Read $Name ReplicaSets" | ConvertFrom-Json
+    $revision = $current.metadata.annotations.'deployment.kubernetes.io/revision'
+    $active = @($sets.items | Where-Object {
+        $_.metadata.annotations.'deployment.kubernetes.io/revision' -eq $revision -and
+        @($_.metadata.ownerReferences | Where-Object { $_.controller -and $_.uid -ceq $current.metadata.uid }).Count -eq 1
+    })
+    if ($active.Count -ne 1) { throw "Unable to identify the active $Name ReplicaSet." }
+    $podList = Invoke-Kube @('get', 'pods', '-l', $label, '-o', 'json') "Read $Name Pods" | ConvertFrom-Json
+    $pods = @($podList.items | Where-Object { -not $_.metadata.deletionTimestamp })
+    if ($pods.Count -ne $Deployment.spec.replicas) { throw "Unexpected number of active $Name Pods." }
+    $identities = @($Runtime.id) + @($Runtime.repoDigests)
+    $observedRestarts = @{}
+    foreach ($pod in $pods) {
+        $status = @($pod.status.containerStatuses | Where-Object { $_.name -ceq 'app' })
+        $uid = [string]$pod.metadata.uid
+        # Existing Pods may already have restarted. Newly created Pods start at zero.
+        $restarted = $null -ne $RestartBaseline -and $status[0].restartCount -gt [int]$RestartBaseline[$uid]
+        $imageId = [string]$status.imageID -replace '^[a-z-]+://', ''
+        if (@($pod.metadata.ownerReferences | Where-Object { $_.controller -and $_.uid -ceq $active[0].metadata.uid }).Count -ne 1 -or
+            @($pod.status.conditions | Where-Object { $_.type -eq 'Ready' -and $_.status -eq 'True' }).Count -ne 1 -or
+            $status.Count -ne 1 -or -not $status[0].ready -or $restarted -or
+            $pod.spec.containers[0].image -cne $Image -or $imageId -cnotin $identities) {
+            throw "$Name Pod readiness, image identity or restart verification failed."
+        }
+        $observedRestarts[$uid] = $status[0].restartCount
+        $port = $script:services[$Name]
+        $health = "fetch('http://127.0.0.1:$port/health',{redirect:''error'',signal:AbortSignal.timeout(5000)}).then(r=>process.exit(r.status===200?0:1)).catch(()=>process.exit(1))"
+        Invoke-Kube @('exec', "pod/$($pod.metadata.name)", '-c', 'app', '--', 'node', '-e', $health) "$Name Pod /health" | Out-Null
+    }
+    foreach ($event in @(Get-Warnings $Name)) {
+        if ($WarningBaseline[$event.metadata.uid] -cne $event.metadata.resourceVersion) {
+            $reason = [string]$event.reason -replace '[^A-Za-z0-9_-]', ''
+            throw "$Name reported a new Kubernetes warning ($reason)."
+        }
+    }
+    [pscustomobject]@{
+        uid = $current.metadata.uid; generation = $current.metadata.generation
+        revision = $revision; replicas = $pods.Count; image = $Image; runtimeId = $Runtime.id
+        podRestarts = $observedRestarts
+    }
+}
+
+function Get-WarningBaseline($Name) {
+    $baseline = @{}
+    foreach ($event in @(Get-Warnings $Name)) {
+        $baseline[$event.metadata.uid] = $event.metadata.resourceVersion
+    }
+    return $baseline
+}
+
+function Test-SameSpec($Expected, $Actual, $Image) {
+    $originalImage = (Get-App $Expected).image
+    try {
+        $Expected.spec.template.spec.containers[0].image = $Image
+        return ((ConvertTo-Json -InputObject $Expected.spec -Depth 80 -Compress) -ceq
+            (ConvertTo-Json -InputObject $Actual.spec -Depth 80 -Compress))
+    } finally {
+        $Expected.spec.template.spec.containers[0].image = $originalImage
+    }
+}
+
+function Set-DeploymentImage($Name, $Deployment, $Image, [switch]$DryRun) {
+    $patch = @(
+        @{ op = 'test'; path = '/metadata/uid'; value = $Deployment.metadata.uid }
+        @{ op = 'test'; path = '/metadata/resourceVersion'; value = $Deployment.metadata.resourceVersion }
+        @{ op = 'test'; path = '/spec/template/spec/containers/0/image'; value = (Get-App $Deployment).image }
+        @{ op = 'replace'; path = '/spec/template/spec/containers/0/image'; value = $Image }
+    )
+    $path = Join-Path $scratch 'patch.json'
+    Write-Text $path (ConvertTo-Json -InputObject $patch -Depth 8)
+    $arguments = @('patch', "deployment/$Name", '--type=json', '--patch-file', $path, '-o', 'json')
+    if ($DryRun) { $arguments += '--dry-run=server' }
+    $result = Invoke-Kube $arguments "Patch $Name image$(if ($DryRun) { ' (server dry run)' })" | ConvertFrom-Json
+    if ((Get-App $result).image -cne $Image -or $result.metadata.uid -cne $Deployment.metadata.uid -or
+        -not (Test-SameSpec $Deployment $result $Image)) {
+        throw "Unexpected $Name patch response."
+    }
+}
+
+function New-ReleaseOverlay($Directory, $Images) {
+    $files = Invoke-Tool git @('ls-files', 'k8s/base/', 'k8s/overlays/minikube/') 'List tracked Kubernetes sources'
+    foreach ($file in $files -split '\r?\n') {
+        if ($file -cnotmatch '^k8s/(?:base|overlays/minikube)/[A-Za-z0-9_-]+\.(?:yaml|md)$') {
+            throw 'Unexpected tracked Kubernetes source path.'
+        }
+        $destination = Join-Path $Directory $file
+        New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $script:root $file) -Destination $destination
+    }
+    $overlay = Join-Path $Directory 'k8s/overlays/minikube'
+    $file = Join-Path $overlay 'kustomization.yaml'
+    $original = Get-Content -LiteralPath $file -Raw
+    $block = [regex]'(?ms)^images:[^\r\n]*\r?\n.*?(?=^[a-zA-Z])'
+    if ($block.Matches($original).Count -ne 1) { throw 'Unable to identify the Minikube overlay image block.' }
+    $newline = [string][char]10
+    $lines = @('images:', '  - name: unitrack-web', "    newTag: $($Images.web.Split(':')[1])")
+    foreach ($name in @('users', 'equipment', 'loans')) {
+        $package, $digest = $Images[$name] -split '@', 2
+        $lines += @("  - name: unitrack-$name", "    newName: $package", "    digest: $digest")
+    }
+    Write-Text $file ($block.Replace($original, (($lines -join $newline) + $newline + $newline)))
+    $rendered = Invoke-Tool kubectl @('kustomize', $overlay) 'Render release Kustomize overlay'
+    foreach ($name in $script:services.Keys) {
+        $deployment = @($rendered -split '(?m)^---\s*\r?\n' | Where-Object {
+            $_ -match '(?m)^kind: Deployment\r?$' -and $_ -match "(?m)^  name: $name\r?$"
+        })
+        $escapedImage = [regex]::Escape($Images[$name])
+        if ($deployment.Count -ne 1 -or $deployment[0] -notmatch '(?m)^  namespace: unitrack\r?$' -or
+            $deployment[0] -notmatch "(?m)^ +image: $escapedImage\r?$" -or
+            $deployment[0] -notmatch '(?m)^ +imagePullPolicy: Never\r?$') {
+            throw "Rendered Deployment for $name does not match the release."
+        }
+        Write-Text (Join-Path $Directory "$name.yaml") ($deployment[0] + $newline)
+    }
+    Write-Text (Join-Path $Directory 'rendered.yaml') ($rendered + $newline)
+}
+
+function Import-Backend($Name, $Reference, $Revision) {
+    Invoke-Docker @('pull', '--platform', 'linux/amd64', $Reference) "Pull approved $Name digest" 600 | Out-Null
+    $local = @(Invoke-Docker @('image', 'inspect', $Reference) "Inspect pulled $Name image" | ConvertFrom-Json)[0]
+    Assert-ImageLabels $local.Config.Labels $Revision $Name
+    if ($local.Os -cne 'linux' -or $local.Architecture -cne 'amd64' -or $Reference -cnotin $local.RepoDigests) {
+        throw "Pulled $Name image differs from the approved digest or platform."
+    }
+    $leaf = 'unitrack-' + [guid]::NewGuid().ToString('N') + '.tar'
+    $archive = Join-Path $scratch $leaf
+    $remote = "/tmp/$leaf"
+    $package, $digest = $Reference -split '@', 2
+    Invoke-Docker @('image', 'save', '--output', $archive, $Reference) "Export $Name digest" 300 | Out-Null
+    $index = Invoke-Tool tar @('-xOf', $archive, 'index.json') "Read $Name archive index" | ConvertFrom-Json
+    if ($digest -cnotin $index.manifests.digest) { throw "Docker export lost the $Name digest. Check the Docker containerd image store." }
+    try {
+        Invoke-Tool minikube @('-p', 'minikube', 'cp', $archive, "minikube:$remote") "Transfer $Name image" 300 | Out-Null
+        Invoke-Node "sudo ctr -n k8s.io images import --local --platform linux/amd64 --digests --base-name $package $remote" "Import $Name digest" 300 | Out-Null
+        $runtime = Get-RuntimeImage $Reference
+        if ($runtime.id -cne $local.Id) { throw "Imported $Name image config differs from the verified Docker image." }
+        return $runtime
+    } finally {
+        try { Invoke-Node "sudo rm -f -- $remote" "Remove temporary $Name image archive" | Out-Null }
+        catch { Write-Warning "Temporary Minikube archive cleanup failed for $Name." }
+    }
+}
+
+function Build-Web($Revision, $Reference) {
+    $archive = Join-Path $scratch 'source.tar'
+    $source = Join-Path $scratch 'source'
+    New-Item -ItemType Directory $source | Out-Null
+    Invoke-Tool git @('archive', '--format=tar', "--output=$archive", $Revision) 'Export approved Web source' 120 | Out-Null
+    Invoke-Tool tar @('-xf', $archive, '-C', $source) 'Extract approved Web source' 120 | Out-Null
+    Invoke-Docker @('build', '--platform', 'linux/amd64', '--target', 'web', '--build-arg', 'NEXT_PUBLIC_SUPABASE_URL',
+        '--build-arg', 'NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY', '--label', "org.opencontainers.image.source=https://github.com/$script:repository",
+        '--label', "org.opencontainers.image.revision=$Revision", '--label', 'org.opencontainers.image.title=UniTrack web',
+        '--tag', $Reference, $source) 'Build local Web image' 1200 | Out-Null
+    $local = @(Invoke-Docker @('image', 'inspect', $Reference) 'Inspect local Web image' | ConvertFrom-Json)[0]
+    Assert-ImageLabels $local.Config.Labels $Revision 'web'
+    if ($local.Os -cne 'linux' -or $local.Architecture -cne 'amd64') { throw 'Unexpected Web image platform.' }
+    $verifier = Get-Content -LiteralPath "$source/.github/scripts/verify-runtime-image.cjs" -Raw
+    Invoke-Docker @('run', '--rm', '--network', 'none', '-i', '--entrypoint', 'node', $Reference, '-', 'web') 'Verify offline Web runtime' 60 $verifier | Out-Null
+    $webArchive = Join-Path $scratch 'web.tar'
+    Invoke-Docker @('image', 'save', '--output', $webArchive, $Reference) 'Export verified Web image' 300 | Out-Null
+    Invoke-Tool minikube @('-p', 'minikube', 'image', 'load', $webArchive, '--pull=false') 'Load local Web image' 300 | Out-Null
+    $runtime = Get-RuntimeImage "docker.io/library/$Reference"
+    if ($runtime.id -cne $local.Id) { throw 'Imported Web image differs from the verified local build.' }
+    return $runtime
+}
+
+function Restore-Deployment($Name, $Snapshot, $Intended) {
+    $oldImage = (Get-App $Snapshot.deployment).image
+    $current = Get-Deployment $Name
+    $currentImage = (Get-App $current).image
+    if ($current.metadata.uid -cne $Snapshot.deployment.metadata.uid -or
+        -not (Test-SameSpec $Snapshot.deployment $current $currentImage) -or
+        $currentImage -cnotin @($oldImage, $Intended)) {
+        throw "$Name changed independently. Refusing to overwrite its current configuration."
+    }
+    $runtime = Get-RuntimeImage $oldImage
+    if ($runtime.id -cne $Snapshot.runtime.id) { throw "Previous $Name image identity is no longer available." }
+    $warnings = Get-WarningBaseline $Name
+    if ($currentImage -cne $oldImage) { Set-DeploymentImage $Name $current $oldImage }
+    Assert-Rollout $Name $Snapshot.deployment $oldImage $runtime $warnings $Snapshot.podRestarts
+}
+
+function Save-Report($Path, $Report) {
+    $destination = Join-Path $Path 'deployment.json'
+    $temporary = Join-Path $Path 'deployment.tmp'
+    Write-Text $temporary (ConvertTo-Json -InputObject $Report -Depth 12)
+    if ([IO.File]::Exists($destination)) {
+        [IO.File]::Replace($temporary, $destination, [NullString]::Value)
+    } else {
+        [IO.File]::Move($temporary, $destination)
+    }
+}
+
+function Get-SafeFailure($Failure) {
+    if ($Failure.Exception.WasThrownFromThrowStatement) { return $Failure.Exception.Message }
+    return 'Unexpected verification or tooling error. Native output is suppressed.'
+}
+
+
+function Assert-AuthReachable {
+    $pods = Invoke-Kube @('get', 'pods', '-l', 'app.kubernetes.io/name=web', '-o', 'json') 'Find Web Pod for Auth reachability' | ConvertFrom-Json
+    $pod = $pods.items | Where-Object {
+        -not $_.metadata.deletionTimestamp -and @($_.status.conditions | Where-Object {
+            $_.type -eq 'Ready' -and $_.status -eq 'True'
+        }).Count -eq 1
+    } | Select-Object -First 1
+    if (-not $pod) { throw 'No Ready Web Pod is available to check Auth reachability.' }
+    $probe = "fetch(new URL('/auth/v1/health',process.argv[1]),{redirect:'error',signal:AbortSignal.timeout(5000)}).then(r=>process.exit([200,401,403].includes(r.status)?0:1)).catch(()=>process.exit(1))"
+    Invoke-Kube @('exec', "pod/$($pod.metadata.name)", '-c', 'app', '--', 'node', '-e', $probe, $env:NEXT_PUBLIC_SUPABASE_URL) 'Check Web Pod route to isolated Auth' | Out-Null
+}
+
+function Invoke-UniTrackDeployment {
+    [CmdletBinding()]
+    param(
+        [switch]$Apply,
+        [string]$ReleasePath = (Join-Path $PSScriptRoot 'releases/step4c1.json'),
+        [string]$Namespace = 'unitrack',
+        [string]$DockerContext = 'desktop-linux',
+        [string]$ReportRoot = (Join-Path ([IO.Path]::GetTempPath()) 'unitrack-deployments'),
+        [ValidateRange(30, 600)][int]$RolloutSeconds = 120
+    )
+    $ErrorActionPreference = 'Stop'
+    trap { throw (Get-SafeFailure $_) }
+    if ($Namespace -cne 'unitrack') { throw 'Only the unitrack namespace is supported.' }
+    $missing = @('git', 'kubectl', 'minikube', 'docker', 'tar', 'curl') | Where-Object {
+        -not (Get-Command $_ -CommandType Application -ErrorAction SilentlyContinue)
+    }
+    if ($missing) { throw "Missing required tools: $($missing -join ', ')." }
+    $release = Read-Release $ReleasePath
+    Write-Host "Context minikube | namespace unitrack | mode $(if ($Apply) { 'Apply' } else { 'Dry run' })"
+    Write-Host "Approved source $($release.revision) | CI run $($release.runId) attempt $($release.attempt)"
+    $id = [guid]::NewGuid().ToString('N')
+    $images = [ordered]@{
+        users = $release.images.users
+        equipment = $release.images.equipment
+        loans = $release.images.loans
+        web = "unitrack-web:local-auth-$($release.revision.Substring(0, 12))-$id"
+    }
+    foreach ($name in $script:services.Keys) { Write-Host "$name -> $($images[$name])" }
+    Write-Host 'Plan: validate release and rollback images, preload backend digests, build local Web, then patch and verify Users, Equipment, Loans, and Web.'
+    $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+    $scratch = Join-Path $tempRoot "unitrack-deploy-$id"
+    $mutex = $null
+    $locked = $false
+    $scratchCreated = $false
+    try {
+        if ($Apply) {
+            $mutex = New-Object Threading.Mutex($false, 'UniTrack-Minikube-Deployment')
+            try { $locked = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
+            if (-not $locked) { throw 'A UniTrack deployment is already running on this workstation.' }
+        }
+        New-Item -ItemType Directory $scratch | Out-Null
+        $scratchCreated = $true
+        $checks = @(
+            { New-ReleaseOverlay $scratch $images }
+            { Assert-Target }
+            { Assert-AuthConfiguration }
+            { Invoke-Tool git @('merge-base', '--is-ancestor', $release.revision, 'refs/remotes/origin/main') 'Verify approved revision is present on origin/main' | Out-Null }
+            { Assert-CiRelease $release }
+            {
+                $endpoint = Invoke-Docker @('context', 'inspect', $DockerContext, '--format', '{{.Endpoints.docker.Host}}') 'Check workstation Docker endpoint'
+                if ($endpoint -cnotmatch '^(?:npipe|unix)://') { throw 'The selected Docker context must use a local named pipe or Unix socket.' }
+                $driver = Invoke-Docker @('info', '--format', '{{json .DriverStatus}}') 'Check Docker daemon and containerd image store'
+                if ($driver -notmatch 'io\.containerd\.snapshotter\.v1') { throw 'The selected Docker daemon must use the containerd image store.' }
+            }
+            { Assert-RegistryRelease $release }
+        )
+        $preflightErrors = foreach ($check in $checks) {
+            try { & $check } catch { Get-SafeFailure $_ }
+        }
+        if ($preflightErrors) { throw ('Preflight failed:' + [Environment]::NewLine + ($preflightErrors -join [Environment]::NewLine)) }
+        $snapshots = @{}
+        $previous = [ordered]@{}
+        foreach ($name in $script:services.Keys) {
+            $deployment = Get-Deployment $name
+            $oldImage = (Get-App $deployment).image
+            $runtime = Get-RuntimeImage $oldImage
+            $previous[$name] = Assert-Rollout $name $deployment $oldImage $runtime (Get-WarningBaseline $name)
+            $snapshots[$name] = @{ deployment = $deployment; runtime = $runtime; podRestarts = $previous[$name].podRestarts }
+            $fresh = Get-Deployment $name
+            if ($fresh.metadata.uid -cne $deployment.metadata.uid -or $fresh.metadata.generation -ne $deployment.metadata.generation) {
+                throw "$name changed during preflight."
+            }
+            $manifest = Join-Path $scratch "$name.yaml"
+            $candidate = Invoke-Kube @('apply', '--dry-run=server', '--validate=strict', '-f', $manifest, '-o', 'json') "Validate rendered $name Deployment" | ConvertFrom-Json
+            if ((Get-App $candidate).image -cne $images[$name] -or -not (Test-SameSpec $fresh $candidate $images[$name])) {
+                throw "The rendered $name overlay differs from the live spec beyond the image. Reconcile its local configuration first."
+            }
+            Set-DeploymentImage $name $fresh $images[$name] -DryRun
+        }
+        Assert-AuthReachable
+        if (-not $Apply) {
+            Write-Host 'Dry run passed. Kustomize rendered, server dry runs passed and previous images are available.'
+            return
+        }
+        if ((Read-Host 'Type DEPLOY minikube/unitrack to authorize this release') -cne 'DEPLOY minikube/unitrack') {
+            throw 'Deployment authorization was not given.'
+        }
+        $reportPath = Join-Path ([IO.Path]::GetFullPath($ReportRoot)) $id
+        New-Item -ItemType Directory -Force $reportPath | Out-Null
+        Copy-Item -LiteralPath "$scratch/k8s", "$scratch/rendered.yaml" -Destination $reportPath -Recurse
+        $report = [ordered]@{
+            context = 'minikube'; namespace = 'unitrack'; startedAtUtc = [DateTime]::UtcNow.ToString('o')
+            revision = $release.revision; runId = $release.runId; attempt = $release.attempt
+            images = $images; previous = $previous; rollout = [ordered]@{}; rollback = [ordered]@{}
+            status = 'preloading'
+        }
+        Save-Report $reportPath $report
+        Write-Host "Deployment report: $reportPath"
+        $attempted = New-Object 'Collections.Generic.List[string]'
+        $stage = 'target recheck'
+        try {
+            Assert-Target
+            $loaded = @{}
+            foreach ($name in @('users', 'equipment', 'loans')) {
+                $stage = "$name preload"
+                $loaded[$name] = Import-Backend $name $images[$name] $release.revision
+            }
+            $stage = 'Web build and preload'
+            $loaded.web = Build-Web $release.revision $images.web
+            $stage = 'target and rollback image recheck'
+            Assert-Target
+            foreach ($name in $script:services.Keys) {
+                $old = $previous[$name]
+                if ((Get-RuntimeImage $old.image).id -cne $old.runtimeId) {
+                    throw "Previous $name image identity changed during preload."
+                }
+            }
+            foreach ($name in $script:services.Keys) {
+                $stage = "$name rollout"
+                $snapshot = $snapshots[$name]
+                $current = Get-Deployment $name
+                if ($current.metadata.uid -cne $snapshot.deployment.metadata.uid -or
+                    $current.metadata.generation -ne $snapshot.deployment.metadata.generation -or
+                    (Get-App $current).image -cne (Get-App $snapshot.deployment).image) {
+                    throw "$name changed after preflight."
+                }
+                $warnings = Get-WarningBaseline $name
+                if ((Get-App $current).image -cne $images[$name]) {
+                    $attempted.Add($name)
+                    $report.status = 'rolling-out'
+                    $report.inFlight = $name
+                    Save-Report $reportPath $report
+                    Set-DeploymentImage $name $current $images[$name]
+                }
+                $report.rollout[$name] = Assert-Rollout $name $snapshot.deployment $images[$name] $loaded[$name] $warnings $snapshot.podRestarts
+                $report.inFlight = $null
+                Save-Report $reportPath $report
+                Write-Host "$name verified."
+            }
+            $report.status = 'deployed'
+        } catch {
+            $report.failureStage = $stage
+            $report.failure = Get-SafeFailure $_
+            $report.status = 'failed-before-patch'
+            if ($attempted.Count) {
+                $report.status = 'rolled-back'
+                for ($index = $attempted.Count - 1; $index -ge 0; $index--) {
+                    $name = $attempted[$index]
+                    try {
+                        $report.rollback[$name] = Restore-Deployment $name $snapshots[$name] $images[$name]
+                    } catch {
+                        $report.rollback[$name] = @{ error = (Get-SafeFailure $_) }
+                        $report.status = 'rollback-incomplete'
+                    }
+                }
+            }
+            throw "Deployment failed at $stage. Status: $($report.status). See $reportPath."
+        } finally {
+            $report.finishedAtUtc = [DateTime]::UtcNow.ToString('o')
+            try { Save-Report $reportPath $report }
+            catch { Write-Warning 'Could not write the final deployment report. Verify the live state before reusing the overlay.' }
+        }
+        Write-Host 'Deployment completed. Use the retained release overlay for subsequent reconciliation.'
+    } finally {
+        if ($scratchCreated -and (Test-Path -LiteralPath $scratch)) {
+            $resolved = (Resolve-Path -LiteralPath $scratch).ProviderPath
+            if ($resolved -eq [IO.Path]::GetFullPath($scratch) -and
+                [IO.Path]::GetDirectoryName($resolved) -eq $tempRoot.TrimEnd([IO.Path]::DirectorySeparatorChar)) {
+                Remove-Item -LiteralPath $resolved -Recurse -Force
+            }
+        }
+        if ($locked) { $mutex.ReleaseMutex() }
+        if ($mutex) { $mutex.Dispose() }
+    }
+}
+
+Export-ModuleMember -Function Invoke-UniTrackDeployment
