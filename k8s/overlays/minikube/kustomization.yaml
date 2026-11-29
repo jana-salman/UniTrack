@@ -7,9 +7,16 @@ resources:
 
 images:
   - name: unitrack-web
-    newTag: local-auth-step3e-reservations
+    newTag: local-auth-step4c
+  - name: unitrack-users
+    newName: ghcr.io/jana-salman/unitrack-users
+    digest: sha256:dfbd697005707360668e5b6d531e8115d145f82830081e8d96b5fef88e5e91b4
+  - name: unitrack-equipment
+    newName: ghcr.io/jana-salman/unitrack-equipment
+    digest: sha256:0efd8a22147ea2b5865e86a7f990305ab6b1f645a300cf7f012f07fcd5953aff
   - name: unitrack-loans
-    newTag: step3e-reservations
+    newName: ghcr.io/jana-salman/unitrack-loans
+    digest: sha256:68ae642a4b4101d22a3f00f8ea681fb42fd58fd262818b572902da386f9fc6ec
 
 configMapGenerator:
   - name: unitrack-minikube-config
