@@ -80,7 +80,7 @@ describe("handover gateway", () => {
     expect(incomplete.status).toBe(409); expect((await incomplete.json()).error).toBe("Check every kit component listed for this equipment.");
     const unticked = await post(confirmBody(checklist((row, i) => i === 1 ? { ...row, checked: false } : row)));
     expect((await unticked.json()).error).toBe("Tick every row after checking it.");
-    const malformed = await POST(new Request("http://web.test/api/handover/" + reservationId, { method: "POST", body: "{" }), fixture.context());
+    const malformed = await POST(new Request("http://web.test/api/handover/" + reservationId, { method: "POST", headers: { Origin: "http://web.test" }, body: "{" }), fixture.context());
     expect(malformed.status).toBe(400);
     expect(fixture.db.state.loans).toHaveLength(0); expect(fixture.status).toBe("reserved");
   });
@@ -244,7 +244,7 @@ describe("review fixes across the Web -> Loans -> Users/Equipment boundary", () 
     expect((await view()).pending).toMatchObject({ state: "applied", recoverableByYou: true });
     const list = await (await LIST(new Request("http://web.test/api/handover"))).json();
     expect(list).toEqual([expect.objectContaining({ reservationId, state: "applied" })]);
-    const recovered = await RECOVER(new Request("http://web.test/api/handover/" + reservationId + "/recover", { method: "POST" }), fixture.context());
+    const recovered = await RECOVER(new Request("http://web.test/api/handover/" + reservationId + "/recover", { method: "POST", headers: { Origin: "http://web.test" } }), fixture.context());
     expect(recovered.status).toBe(200); expect(await recovered.json()).toMatchObject({ reservationId, status: "checked_out" });
     expect(fixture.db.state.records).toHaveLength(6);
     expect(fixture.db.state.records.find(r => r.kit_component_id === kitComponents[0].id)).toMatchObject({ condition_status: "missing", notes: "Charger not in the case" });
