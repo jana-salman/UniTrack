@@ -1,11 +1,11 @@
 # UniTrack Minikube runtime configuration
 
-This overlay configures the `unitrack` namespace for local backend integration.
-It inherits the smoke images from `../../base`. Verify the disposable database,
-its restricted runtime logins, and the required Secrets before applying. The
-synthetic Web image supports process checks and can be used as an in-cluster
-test client. Browser sign-in depends on a separate approved Auth configuration
-and a Web image built for it.
+This overlay configures the `unitrack` namespace for local integration. It
+inherits the three backend smoke images from `../../base` and selects
+`unitrack-web:local-auth-test` for browser sign-in. Verify the disposable
+database, its restricted runtime logins, and the required Secrets before
+applying. The local Auth service and disposable UniTrack PostgreSQL database
+are separate dependencies.
 
 ## Configuration and startup
 
@@ -41,38 +41,40 @@ Keep credentials out of Git, build arguments, command history, and printed
 manifests. Web uses Supabase's public URL and publishable key and has no
 `DATABASE_URL`.
 
-## Build Web for the approved test project
+## Build Web for isolated local Auth
 
-After verifying the URL and publishable key belong to the same approved
-non-production Supabase project, supply those two public values in the
-PowerShell environment. The following commands forward only the named public
-variables to the existing Dockerfile. Next.js embeds them at build time. For a
-new test build, use a fresh tag that matches the overlay image override.
+Start with a healthy, unlinked local Supabase Auth project outside this
+repository. Verify the local gateway is reachable from Minikube and that the
+publishable key belongs to that same local project. Supply the publishable key
+through `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` in the build process environment.
+If using the Supabase CLI to retrieve it, capture the status output privately
+and extract only the publishable key. CLI status can also contain credentials.
+
+The commands below use the local gateway route verified with the Docker Desktop
+Minikube profile. Next.js embeds the named public settings at build time.
+`local-auth-test` is a local-only tag. On another computer, rebuild it using
+that computer's isolated Auth project's publishable key and load it into its
+Minikube image store before applying the overlay. The base uses
+`imagePullPolicy: Never`, so Kubernetes expects the image to be present locally.
 
 ```powershell
-if ([string]::IsNullOrWhiteSpace($env:NEXT_PUBLIC_SUPABASE_URL) -or
-    [string]::IsNullOrWhiteSpace($env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY)) {
-  throw 'The approved public Supabase build settings are required.'
+$env:NEXT_PUBLIC_SUPABASE_URL = 'http://host.minikube.internal:54321'
+if ([string]::IsNullOrWhiteSpace($env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY)) {
+  throw 'The local Supabase publishable key is required.'
 }
 
 docker build --target web `
   --build-arg NEXT_PUBLIC_SUPABASE_URL `
   --build-arg NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY `
-  --tag unitrack-web:minikube-test .
+  --tag unitrack-web:local-auth-test .
 if ($LASTEXITCODE -ne 0) { throw 'Web image build failed.' }
 
-minikube -p minikube image load unitrack-web:minikube-test --daemon --pull=false
+minikube -p minikube image load unitrack-web:local-auth-test --daemon --pull=false
 if ($LASTEXITCODE -ne 0) { throw 'Minikube image import failed.' }
 ```
 
-After the image is available and the approved runtime configuration is complete,
-add this image override to the Minikube overlay and validate the rendered result.
-
-```yaml
-images:
-  - name: unitrack-web
-    newTag: minikube-test
-```
+Use a fresh local tag and update the overlay to match when replacing an existing
+test image. Keep the previous image available for rollback.
 
 From the repository root, the following validation renders the overlay and asks
 the local API server to validate it without persisting resources. A successful
@@ -84,6 +86,15 @@ kubectl config current-context
 kubectl kustomize k8s/overlays/minikube
 kubectl --context=minikube apply --dry-run=server --validate=strict -k k8s/overlays/minikube
 ```
+
+For browser verification, port-forward the Web Service with
+`kubectl --context=minikube -n unitrack port-forward service/web 4300:3000`
+and open `http://localhost:4300`. The browser sends the login form to Web.
+The Web server reaches Supabase Auth and uses the Users service to check that
+the authenticated UUID and email match an active UniTrack profile. Use synthetic
+accounts from the isolated Auth project with emails under `mail.aub.edu` or
+`aub.edu.lb`. Verify the role dashboard, reload the page, then sign out and
+confirm that protected routes redirect to login.
 
 ## Rollout and readiness
 

@@ -5,6 +5,10 @@ namespace: unitrack
 resources:
   - ../../base
 
+images:
+  - name: unitrack-web
+    newTag: local-auth-test
+
 configMapGenerator:
   - name: unitrack-minikube-config
     literals:
