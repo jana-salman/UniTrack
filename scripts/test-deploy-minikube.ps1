@@ -136,21 +136,28 @@ $failed = 0
                         $image = $d.spec.template.spec.containers[0].image
                         $restarts = [int](($script:state.restart -eq $name -and $image -notmatch ':previous$') -or
                             ($script:state.historicalRestart -eq $name -and $image -match ':previous$'))
+                        $ready = -not ($script:state.unready -eq $name -and $image -notmatch ':previous$')
                         return (Json @{ items = @(@{
-                            metadata = @{ name = "$name-pod"; uid = "$name-$($d.metadata.generation)-pod"; ownerReferences = @(@{ controller = $true; uid = "$name-rs" }) }
+                            metadata = @{ name = "$name-$($d.metadata.generation)-pod"; uid = "$name-$($d.metadata.generation)-pod"; ownerReferences = @(@{ controller = $true; uid = "$name-rs" }) }
                             spec = @{ containers = @(@{ image = $image }) }
-                            status = @{ conditions = @(@{ type = 'Ready'; status = 'True' })
-                                containerStatuses = @(@{ name = 'app'; ready = $true; restartCount = $restarts; imageID = (Runtime $image).id })
+                            status = @{ conditions = @(@{ type = 'Ready'; status = $(if ($ready) { 'True' } else { 'False' }) })
+                                containerStatuses = @(@{ name = 'app'; ready = $ready; restartCount = $restarts; imageID = (Runtime $image).id })
                             }
                         }) })
                     }
                     'events' {
                         $warnings = @()
-                        if ($script:state.warning -and $script:state.writes.Count -eq 1) {
+                        $affectedPods = switch ($script:state.warningMode) {
+                            'outgoing' { if ($script:state.writes.Count -ge 1) { 'users-1-pod' } }
+                            'startup' { if ($script:state.writes.Count -ge 1) { 'users-2-pod' } }
+                            'rollback' { if ($script:state.writes.Count -ge 2) { 'users-1-pod'; 'users-3-pod' } }
+                        }
+                        foreach ($pod in $affectedPods) {
                             $warnings += @{
-                                metadata = @{ uid = 'warning-uid'; resourceVersion = '2' }; reason = 'Unhealthy'
+                                metadata = @{ uid = $pod; resourceVersion = '2' }
+                                reason = 'Unhealthy'; count = 1
                                 message = $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY
-                                involvedObject = @{ kind = 'Pod'; name = 'users-new-pod' }
+                                involvedObject = @{ kind = 'Pod'; name = $pod }
                             }
                         }
                         return (Json @{ items = $warnings })
@@ -162,13 +169,17 @@ $failed = 0
                 if ($script:state.failRollout -eq $name -and $d.spec.template.spec.containers[0].image -notmatch ':previous$') {
                     throw "Wait for $name rollout failed (exit 1)."
                 }
-                if ($script:state.failRestore -eq $name -and $script:state.writes.Count -gt 2 -and
-                    $d.spec.template.spec.containers[0].image -match ':previous$') {
-                    throw "Restored $name readiness failed."
+                if ($script:state.timeout -eq $name -and $d.spec.template.spec.containers[0].image -notmatch ':previous$') {
+                    if ($Arguments -cnotcontains '--timeout=120s') { throw 'Missing rollout timeout.' }
+                    throw "Wait for $name rollout timed out."
                 }
                 return ''
             }
             'exec' {
+                if ($script:state.failRestore -eq $name -and $script:state.writes.Count -gt 2 -and
+                    $script:state.deployments[$name].spec.template.spec.containers[0].image -match ':previous$') {
+                    throw "Restored $name Pod /health failed."
+                }
                 if ($Arguments[8] -ceq 'node' -and $Arguments[9] -ceq '-e') {
                     $script:state.probes[$Action] = $Arguments[10]
                 }
@@ -198,6 +209,13 @@ $failed = 0
                 if ($Arguments -cnotcontains '--dry-run=server') {
                     $script:state.writes.Add("$name $($patch[3].value)")
                     $d.metadata.generation++
+                    $d.status.observedGeneration = $d.metadata.generation
+                    if ($script:state.failedCondition -eq $name) {
+                        $d.status.conditions[1].status = $(if ($patch[3].value -match ':previous$') { 'True' } else { 'False' })
+                    }
+                    if ($script:state.wrongReplicaCount -eq $name) {
+                        $d.status.readyReplicas = [int]($patch[3].value -match ':previous$')
+                    }
                     $d.metadata.resourceVersion = [string]$d.metadata.generation
                     $d.metadata.annotations.'deployment.kubernetes.io/revision' = [string]$d.metadata.generation
                     $script:state.deployments[$name] = $d
@@ -218,6 +236,10 @@ $failed = 0
         foreach ($name in $script:services.Keys) {
             $script:state.deployments[$name] = (Json @{
                 metadata = @{ uid = "$name-uid"; generation = 1; resourceVersion = '1'; annotations = @{ 'deployment.kubernetes.io/revision' = '1' } }
+                status = @{
+                    observedGeneration = 1; replicas = 1; updatedReplicas = 1; readyReplicas = 1; availableReplicas = 1
+                    conditions = @(@{ type = 'Available'; status = 'True' }, @{ type = 'Progressing'; status = 'True' })
+                }
                 spec = @{ replicas = 1; template = @{ spec = @{ containers = @(@{ name = 'app'; image = "unitrack-$($name):previous"; imagePullPolicy = 'Never' }) } } }
             }) | ConvertFrom-Json
         }
@@ -380,14 +402,54 @@ try {
         $root = Join-Path $testRoot 'failed-rollback'
         Expect-Error { Invoke-UniTrackDeployment -Apply -ReportRoot $root } 'rollback-incomplete'
         $report = Get-Report $root
-        Assert-True ($report.rollback.equipment.error -and $report.rollback.users.image) 'Incomplete recovery was not recorded.'
+        Assert-True ($report.rollback.equipment.error -match 'Pod /health failed' -and $report.rollback.users.image) 'Incomplete recovery was not recorded.'
     }
-    Run-Test 'new events fail rollout without logging event messages' {
-        Configure { $script:state.warning = $true }
-        $root = Join-Path $testRoot 'warning'
+    Run-Test 'warning from an outgoing Pod is retained without failing the rollout' {
+        Configure { $script:state.warningMode = 'outgoing' }
+        $root = Join-Path $testRoot 'outgoing-warning'
+        Invoke-UniTrackDeployment -Apply -ReportRoot $root
+        $report = Get-Report $root
+        Assert-True ($report.status -eq 'deployed' -and $report.warnings.rollout.users.events[0].name -ceq 'users-1-pod') 'Outgoing warning caused failure or was lost.'
+    }
+    Run-Test 'temporary startup warning followed by healthy readiness is diagnostic' {
+        Configure { $script:state.warningMode = 'startup' }
+        $root = Join-Path $testRoot 'startup-warning'
+        Invoke-UniTrackDeployment -Apply -ReportRoot $root
+        $report = Get-Report $root
+        Assert-True ($report.status -eq 'deployed' -and $report.warnings.rollout.users.events[0].name -ceq 'users-2-pod' -and
+            $report.warnings.rollout.users.events[0].reason -ceq 'Unhealthy' -and
+            (ConvertTo-Json $report -Depth 12) -notmatch 'fixture_canary') 'Startup warning caused failure, was lost, or leaked the message.'
+    }
+    Run-Test 'persistent Pod readiness failure rolls back even if rollout status succeeds' {
+        Configure { $script:state.unready = 'users'; $script:state.warningMode = 'startup' }
+        $root = Join-Path $testRoot 'unready'
         Expect-Error { Invoke-UniTrackDeployment -Apply -ReportRoot $root } 'rolled-back'
         $report = Get-Report $root
-        Assert-True ($report.failure -match 'Unhealthy' -and (ConvertTo-Json $report -Depth 12) -notmatch 'fixture_canary') 'Warning reason was missing or the event message leaked.'
+        Assert-True ($report.failure -match 'Pod readiness' -and $report.warnings.rollout.users.events[0].reason -eq 'Unhealthy' -and
+            -not $report.rollout.equipment) 'Readiness failure did not stop rollout or retain diagnostics.'
+    }
+    Run-Test 'rollout timeout stops subsequent deployments' {
+        Configure { $script:state.timeout = 'users' }
+        $root = Join-Path $testRoot 'timeout'
+        Expect-Error { Invoke-UniTrackDeployment -Apply -ReportRoot $root } 'rolled-back'
+        $report = Get-Report $root
+        Assert-True ($report.failure -match 'rollout timed out' -and -not $report.rollout.equipment) 'Timeout did not stop rollout.'
+    }
+    Run-Test 'rollback with historical and startup warnings verifies prior readiness and health' {
+        Configure { $script:state.failRollout = 'users'; $script:state.warningMode = 'rollback' }
+        $root = Join-Path $testRoot 'rollback-warnings'
+        Expect-Error { Invoke-UniTrackDeployment -Apply -ReportRoot $root } 'rolled-back'
+        $report = Get-Report $root
+        Assert-True ($report.rollback.users.image -ceq 'unitrack-users:previous' -and $report.rollback.users.replicas -eq 1 -and
+            ($report.warnings.rollback.users.events.name -join ',') -ceq 'users-1-pod,users-3-pod') 'Verified rollback or its warnings were not recorded.'
+    }
+    foreach ($scenario in @('failedCondition', 'wrongReplicaCount')) {
+        Run-Test "Deployment verification rejects $scenario" {
+            & $module { param($key) $script:state[$key] = 'users' } $scenario
+            $root = Join-Path $testRoot $scenario
+            Expect-Error { Invoke-UniTrackDeployment -Apply -ReportRoot $root } 'rolled-back'
+            Assert-True ((Get-Report $root).failure -match 'conditions or replica counts') 'Invalid Deployment status was accepted.'
+        }
     }
     Run-Test 'stable historical restarts do not block the dry run' {
         Configure { $script:state.historicalRestart = 'users' }

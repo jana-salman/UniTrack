@@ -195,12 +195,45 @@ function Get-Warnings($Name) {
     }
 }
 
-function Assert-Rollout($Name, $Deployment, $Image, $Runtime, $WarningBaseline, $RestartBaseline) {
+function Assert-Rollout($Name, $Deployment, $Image, $Runtime, $Diagnostics, $RestartBaseline) {
+    try {
+        Confirm-Rollout $Name $Deployment $Image $Runtime $RestartBaseline
+    } finally {
+        # Events can arrive late or belong to outgoing Pods. The verified
+        # Deployment, Pod and health state determines the rollout outcome.
+        try {
+            $Diagnostics.events = @(Get-Warnings $Name | ForEach-Object {
+                [pscustomobject]@{
+                    reason = [string]$_.reason -replace '[^A-Za-z0-9_-]', ''
+                    kind = [string]$_.involvedObject.kind -replace '[^A-Za-z]', ''
+                    name = [string]$_.involvedObject.name -replace '[^a-z0-9.-]', ''
+                    count = $_.count
+                }
+            })
+        } catch {
+            $Diagnostics.collectionError = 'Kubernetes warning events could not be read.'
+        }
+    }
+}
+
+function Confirm-Rollout($Name, $Deployment, $Image, $Runtime, $RestartBaseline) {
     Invoke-Kube @('rollout', 'status', "deployment/$Name", "--timeout=$($RolloutSeconds)s") "Wait for $Name rollout" ($RolloutSeconds + 10) | Out-Null
     $current = Get-Deployment $Name
     if ($current.metadata.uid -cne $Deployment.metadata.uid -or (Get-App $current).image -cne $Image -or
         -not (Test-SameSpec $Deployment $current $Image)) {
         throw "$Name Deployment changed unexpectedly."
+    }
+    $desired = $Deployment.spec.replicas
+    $status = $current.status
+    $available = @($status.conditions | Where-Object { $_.type -eq 'Available' -and $_.status -eq 'True' })
+    $failed = @($status.conditions | Where-Object {
+        ($_.type -eq 'Progressing' -and $_.status -eq 'False') -or
+        ($_.type -eq 'ReplicaFailure' -and $_.status -eq 'True')
+    })
+    if ($status.observedGeneration -ne $current.metadata.generation -or $available.Count -ne 1 -or
+        $failed.Count -gt 0 -or $status.replicas -ne $desired -or $status.updatedReplicas -ne $desired -or
+        $status.readyReplicas -ne $desired -or $status.availableReplicas -ne $desired) {
+        throw "$Name Deployment conditions or replica counts did not confirm readiness."
     }
     $label = "app.kubernetes.io/name=$Name"
     $sets = Invoke-Kube @('get', 'replicasets', '-l', $label, '-o', 'json') "Read $Name ReplicaSets" | ConvertFrom-Json
@@ -211,7 +244,10 @@ function Assert-Rollout($Name, $Deployment, $Image, $Runtime, $WarningBaseline, 
     })
     if ($active.Count -ne 1) { throw "Unable to identify the active $Name ReplicaSet." }
     $podList = Invoke-Kube @('get', 'pods', '-l', $label, '-o', 'json') "Read $Name Pods" | ConvertFrom-Json
-    $pods = @($podList.items | Where-Object { -not $_.metadata.deletionTimestamp })
+    $pods = @($podList.items | Where-Object {
+        -not $_.metadata.deletionTimestamp -and
+        @($_.metadata.ownerReferences | Where-Object { $_.controller -and $_.uid -ceq $active[0].metadata.uid }).Count -eq 1
+    })
     if ($pods.Count -ne $Deployment.spec.replicas) { throw "Unexpected number of active $Name Pods." }
     $identities = @($Runtime.id) + @($Runtime.repoDigests)
     $observedRestarts = @{}
@@ -221,8 +257,7 @@ function Assert-Rollout($Name, $Deployment, $Image, $Runtime, $WarningBaseline, 
         # Existing Pods may already have restarted. Newly created Pods start at zero.
         $restarted = $null -ne $RestartBaseline -and $status[0].restartCount -gt [int]$RestartBaseline[$uid]
         $imageId = [string]$status.imageID -replace '^[a-z-]+://', ''
-        if (@($pod.metadata.ownerReferences | Where-Object { $_.controller -and $_.uid -ceq $active[0].metadata.uid }).Count -ne 1 -or
-            @($pod.status.conditions | Where-Object { $_.type -eq 'Ready' -and $_.status -eq 'True' }).Count -ne 1 -or
+        if (@($pod.status.conditions | Where-Object { $_.type -eq 'Ready' -and $_.status -eq 'True' }).Count -ne 1 -or
             $status.Count -ne 1 -or -not $status[0].ready -or $restarted -or
             $pod.spec.containers[0].image -cne $Image -or $imageId -cnotin $identities) {
             throw "$Name Pod readiness, image identity or restart verification failed."
@@ -232,25 +267,11 @@ function Assert-Rollout($Name, $Deployment, $Image, $Runtime, $WarningBaseline, 
         $health = "fetch('http://127.0.0.1:$port/health',{redirect:'error',signal:AbortSignal.timeout(5000)}).then(r=>process.exit(r.status===200?0:1)).catch(()=>process.exit(1))"
         Invoke-Kube @('exec', "pod/$($pod.metadata.name)", '-c', 'app', '--', 'node', '-e', $health) "$Name Pod /health" | Out-Null
     }
-    foreach ($event in @(Get-Warnings $Name)) {
-        if ($WarningBaseline[$event.metadata.uid] -cne $event.metadata.resourceVersion) {
-            $reason = [string]$event.reason -replace '[^A-Za-z0-9_-]', ''
-            throw "$Name reported a new Kubernetes warning ($reason)."
-        }
-    }
     [pscustomobject]@{
         uid = $current.metadata.uid; generation = $current.metadata.generation
         revision = $revision; replicas = $pods.Count; image = $Image; runtimeId = $Runtime.id
         podRestarts = $observedRestarts
     }
-}
-
-function Get-WarningBaseline($Name) {
-    $baseline = @{}
-    foreach ($event in @(Get-Warnings $Name)) {
-        $baseline[$event.metadata.uid] = $event.metadata.resourceVersion
-    }
-    return $baseline
 }
 
 function Test-SameSpec($Expected, $Actual, $Image) {
@@ -369,7 +390,7 @@ function Build-Web($Revision, $Reference) {
     return $runtime
 }
 
-function Restore-Deployment($Name, $Snapshot, $Intended) {
+function Restore-Deployment($Name, $Snapshot, $Intended, $Diagnostics) {
     $oldImage = (Get-App $Snapshot.deployment).image
     $current = Get-Deployment $Name
     $currentImage = (Get-App $current).image
@@ -380,9 +401,8 @@ function Restore-Deployment($Name, $Snapshot, $Intended) {
     }
     $runtime = Get-RuntimeImage $oldImage
     if ($runtime.id -cne $Snapshot.runtime.id) { throw "Previous $Name image identity is no longer available." }
-    $warnings = Get-WarningBaseline $Name
     if ($currentImage -cne $oldImage) { Set-DeploymentImage $Name $current $oldImage }
-    Assert-Rollout $Name $Snapshot.deployment $oldImage $runtime $warnings $Snapshot.podRestarts
+    Assert-Rollout $Name $Snapshot.deployment $oldImage $runtime $Diagnostics $Snapshot.podRestarts
 }
 
 function Save-Report($Path, $Report) {
@@ -476,11 +496,13 @@ function Invoke-UniTrackDeployment {
         if ($preflightErrors) { throw ('Preflight failed:' + [Environment]::NewLine + ($preflightErrors -join [Environment]::NewLine)) }
         $snapshots = @{}
         $previous = [ordered]@{}
+        $previousWarnings = [ordered]@{}
         foreach ($name in $script:services.Keys) {
             $deployment = Get-Deployment $name
             $oldImage = (Get-App $deployment).image
             $runtime = Get-RuntimeImage $oldImage
-            $previous[$name] = Assert-Rollout $name $deployment $oldImage $runtime (Get-WarningBaseline $name)
+            $previousWarnings[$name] = @{}
+            $previous[$name] = Assert-Rollout $name $deployment $oldImage $runtime $previousWarnings[$name]
             $snapshots[$name] = @{ deployment = $deployment; runtime = $runtime; podRestarts = $previous[$name].podRestarts }
             $fresh = Get-Deployment $name
             if ($fresh.metadata.uid -cne $deployment.metadata.uid -or $fresh.metadata.generation -ne $deployment.metadata.generation) {
@@ -508,6 +530,7 @@ function Invoke-UniTrackDeployment {
             context = 'minikube'; namespace = 'unitrack'; startedAtUtc = [DateTime]::UtcNow.ToString('o')
             revision = $release.revision; runId = $release.runId; attempt = $release.attempt
             images = $images; previous = $previous; rollout = [ordered]@{}; rollback = [ordered]@{}
+            warnings = @{ previous = $previousWarnings; rollout = [ordered]@{}; rollback = [ordered]@{} }
             status = 'preloading'
         }
         Save-Report $reportPath $report
@@ -540,7 +563,7 @@ function Invoke-UniTrackDeployment {
                     (Get-App $current).image -cne (Get-App $snapshot.deployment).image) {
                     throw "$name changed after preflight."
                 }
-                $warnings = Get-WarningBaseline $name
+                $report.warnings.rollout[$name] = @{}
                 if ((Get-App $current).image -cne $images[$name]) {
                     $attempted.Add($name)
                     $report.status = 'rolling-out'
@@ -548,7 +571,7 @@ function Invoke-UniTrackDeployment {
                     Save-Report $reportPath $report
                     Set-DeploymentImage $name $current $images[$name]
                 }
-                $report.rollout[$name] = Assert-Rollout $name $snapshot.deployment $images[$name] $loaded[$name] $warnings $snapshot.podRestarts
+                $report.rollout[$name] = Assert-Rollout $name $snapshot.deployment $images[$name] $loaded[$name] $report.warnings.rollout[$name] $snapshot.podRestarts
                 $report.inFlight = $null
                 Save-Report $reportPath $report
                 Write-Host "$name verified."
@@ -563,7 +586,8 @@ function Invoke-UniTrackDeployment {
                 for ($index = $attempted.Count - 1; $index -ge 0; $index--) {
                     $name = $attempted[$index]
                     try {
-                        $report.rollback[$name] = Restore-Deployment $name $snapshots[$name] $images[$name]
+                        $report.warnings.rollback[$name] = @{}
+                        $report.rollback[$name] = Restore-Deployment $name $snapshots[$name] $images[$name] $report.warnings.rollback[$name]
                     } catch {
                         $report.rollback[$name] = @{ error = (Get-SafeFailure $_) }
                         $report.status = 'rollback-incomplete'
