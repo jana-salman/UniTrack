@@ -1,0 +1,53 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: unitrack
+
+resources:
+  - ../../base
+
+images:
+  - name: unitrack-web
+    newTag: local-auth-test
+
+configMapGenerator:
+  - name: unitrack-minikube-config
+    literals:
+      - ALLOWED_EMAIL_DOMAINS=mail.aub.edu,aub.edu.lb
+      # Verified against the disposable Docker PostgreSQL route in Step 3B.
+      - LOANS_DATABASE_SESSION_AFFINITY=confirmed
+
+patches:
+  - path: runtime-env.yaml
+  - path: backend-readiness.yaml
+    target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: users|equipment|loans
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: runtime-defaults
+      spec:
+        minReadySeconds: 5
+        strategy:
+          type: RollingUpdate
+          rollingUpdate:
+            maxUnavailable: 0
+            maxSurge: 1
+        template:
+          spec:
+            containers:
+              - name: app
+                env:
+                  - name: INTERNAL_JWT_SECRET
+                    valueFrom:
+                      secretKeyRef:
+                        name: unitrack-internal-auth
+                        key: INTERNAL_JWT_SECRET
+                        optional: false

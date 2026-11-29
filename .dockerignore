@@ -1,0 +1,33 @@
+# Local configuration and credentials at any depth
+**/.env*
+**/.npmrc
+**/.netrc
+**/.ssh
+**/.aws
+**/.vercel
+**/credentials
+**/credentials.*
+**/secrets
+**/secrets.*
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+
+# Install and generate these inside the builder
+**/.git
+**/node_modules
+**/.next
+**/out
+**/build
+**/dist
+**/coverage
+**/*.tsbuildinfo
+**/next-env.d.ts
+**/npm-debug.log*
+
+# No database files are needed to build the applications
+database
+**/*.dump
+**/*.bak
+**/*.backup

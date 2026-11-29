@@ -1,10 +1,16 @@
 [CmdletBinding()]
-param([switch]$KeepDatabase)
+param(
+  [switch]$KeepDatabase,
+  [switch]$Minikube
+)
 
 $ErrorActionPreference = 'Stop'
 $composeFile = Join-Path $PSScriptRoot 'compose.yaml'
 $repositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $projectName = 'unitrack-sprint2-verification'
+if ($Minikube) {
+  $projectName = 'unitrack-minikube-db-test'
+}
 $databaseUrl = 'postgresql://unitrack_local_test:local_test_only@127.0.0.1:55433/unitrack_test'
 $containerStarted = $false
 $runSucceeded = $false
@@ -23,6 +29,19 @@ function Invoke-PsqlFile([string]$path, [string]$step) {
   Assert-LastExitCode $step
 }
 try {
+  if ($Minikube) {
+    # Refuse to reuse or clean up a previously created integration database.
+    $projectFilter = "label=com.docker.compose.project=$projectName"
+    $existingContainers = docker ps --all --quiet --filter $projectFilter
+    Assert-LastExitCode 'Check for existing Minikube test containers'
+    $existingVolumes = docker volume ls --quiet --filter $projectFilter
+    Assert-LastExitCode 'Check for existing Minikube test volumes'
+    $existingNetworks = docker network ls --quiet --filter $projectFilter
+    Assert-LastExitCode 'Check for existing Minikube test networks'
+    if ($existingContainers -or $existingVolumes -or $existingNetworks) {
+      throw 'The Minikube test project already exists. Inspect it before running the harness again.'
+    }
+  }
   Write-Host 'Starting isolated disposable PostgreSQL on 127.0.0.1:55433...'
   # Request cleanup before startup so a partial create/start failure cannot
   # leave this explicitly named local project behind.
@@ -140,7 +159,7 @@ try {
 finally {
   if ($containerStarted -and $KeepDatabase -and $runSucceeded) {
     Write-Host 'Keeping the disposable PostgreSQL container running for local browser acceptance.'
-    Write-Host 'After testing, run: docker compose --project-name unitrack-sprint2-verification --file .\database\local-test\compose.yaml down --volumes --remove-orphans'
+    Write-Host "After testing, run: docker compose --project-name $projectName --file .\database\local-test\compose.yaml down --volumes --remove-orphans"
   }
   elseif ($containerStarted) {
     Write-Host 'Removing the disposable PostgreSQL container and temporary data...'

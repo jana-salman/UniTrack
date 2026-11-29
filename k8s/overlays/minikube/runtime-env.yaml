@@ -1,0 +1,77 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  template:
+    spec:
+      containers:
+        - name: app
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+          env:
+            - name: ALLOWED_EMAIL_DOMAINS
+              valueFrom:
+                configMapKeyRef:
+                  name: unitrack-minikube-config
+                  key: ALLOWED_EMAIL_DOMAINS
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: users
+spec:
+  template:
+    spec:
+      containers:
+        - name: app
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: unitrack-users-db
+                  key: DATABASE_URL
+                  optional: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: equipment
+spec:
+  template:
+    spec:
+      containers:
+        - name: app
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: unitrack-equipment-db
+                  key: DATABASE_URL
+                  optional: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: loans
+spec:
+  template:
+    spec:
+      containers:
+        - name: app
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: unitrack-loans-db
+                  key: DATABASE_URL
+                  optional: false
+            - name: LOANS_DATABASE_SESSION_AFFINITY
+              valueFrom:
+                configMapKeyRef:
+                  name: unitrack-minikube-config
+                  key: LOANS_DATABASE_SESSION_AFFINITY
