@@ -229,7 +229,7 @@ function Assert-Rollout($Name, $Deployment, $Image, $Runtime, $WarningBaseline, 
         }
         $observedRestarts[$uid] = $status[0].restartCount
         $port = $script:services[$Name]
-        $health = "fetch('http://127.0.0.1:$port/health',{redirect:''error'',signal:AbortSignal.timeout(5000)}).then(r=>process.exit(r.status===200?0:1)).catch(()=>process.exit(1))"
+        $health = "fetch('http://127.0.0.1:$port/health',{redirect:'error',signal:AbortSignal.timeout(5000)}).then(r=>process.exit(r.status===200?0:1)).catch(()=>process.exit(1))"
         Invoke-Kube @('exec', "pod/$($pod.metadata.name)", '-c', 'app', '--', 'node', '-e', $health) "$Name Pod /health" | Out-Null
     }
     foreach ($event in @(Get-Warnings $Name)) {

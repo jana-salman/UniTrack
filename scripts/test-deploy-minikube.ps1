@@ -169,6 +169,9 @@ $failed = 0
                 return ''
             }
             'exec' {
+                if ($Arguments[8] -ceq 'node' -and $Arguments[9] -ceq '-e') {
+                    $script:state.probes[$Action] = $Arguments[10]
+                }
                 if ($script:state.noAuthRoute -and $Action -match 'route to isolated Auth') { throw 'Auth route unavailable.' }
                 return ''
             }
@@ -210,7 +213,7 @@ $failed = 0
         $script:state = @{
             context = 'minikube'; namespace = 'unitrack'; deployments = @{}; answer = 'DEPLOY minikube/unitrack'
             calls = (New-Object 'Collections.Generic.List[string]'); writes = (New-Object 'Collections.Generic.List[string]')
-            prompted = $false
+            prompted = $false; probes = @{}
         }
         foreach ($name in $script:services.Keys) {
             $script:state.deployments[$name] = (Json @{
@@ -258,6 +261,17 @@ try {
         Assert-True ($output -match 'Dry run passed' -and -not $state.prompted -and $state.writes.Count -eq 0) 'Dry run changed state or requested authorization.'
         Assert-True (-not ($state.calls -match '^docker .* (pull|build|run) |^minikube .* (cp|image load) ')) 'Dry run performed an image mutation.'
         Assert-True (@($state.calls -match 'patch .*--dry-run=server').Count -eq 4) 'Expected four safe patch validations.'
+    }
+    Run-Test 'generated Pod health and Auth probes pass node --check' {
+        $node = Get-Command node -CommandType Application | Select-Object -First 1
+        Invoke-UniTrackDeployment 6>$null
+        $probes = (Get-State).probes
+        foreach ($probe in @('users Pod /health', 'equipment Pod /health', 'loans Pod /health',
+                'web Pod /health', 'Check Web Pod route to isolated Auth')) {
+            Assert-True ($probes.ContainsKey($probe) -and $probes[$probe]) "No generated JavaScript captured for $probe."
+            $probes[$probe] | & $node.Source --check -
+            Assert-True ($LASTEXITCODE -eq 0) "Node rejected the generated JavaScript for $probe."
+        }
     }
     Run-Test 'Apply needs exact authorization' {
         Configure { $script:state.answer = 'yes' }
