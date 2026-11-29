@@ -1,11 +1,12 @@
 # UniTrack Minikube runtime configuration
 
 This overlay configures the `unitrack` namespace for local integration. It
-inherits the three backend smoke images from `../../base` and selects
-`unitrack-web:local-auth-step3d-origin` for browser sign-in. Verify the disposable
-database, its restricted runtime logins, and the required Secrets before
-applying. The local Auth service and disposable UniTrack PostgreSQL database
-are separate dependencies.
+inherits the Users and Equipment smoke images from `../../base`, selects
+`unitrack-web:local-auth-step3e-reservations` for browser sign-in, and uses
+`unitrack-loans:step3e-reservations` for the Student reservation read. Verify
+the disposable database, its restricted runtime logins, and the required
+Secrets before applying. The local Auth service and disposable UniTrack
+PostgreSQL database are separate dependencies.
 
 ## Configuration and startup
 
@@ -52,7 +53,7 @@ and extract only the publishable key. CLI status can also contain credentials.
 
 The commands below use the local gateway route verified with the Docker Desktop
 Minikube profile. Next.js embeds the named public settings at build time.
-`local-auth-step3d-origin` is a local-only tag. On another computer, rebuild it using
+`local-auth-step3e-reservations` is a local-only tag. On another computer, rebuild it using
 that computer's isolated Auth project's publishable key and load it into its
 Minikube image store before applying the overlay. The base uses
 `imagePullPolicy: Never`, so Kubernetes expects the image to be present locally.
@@ -66,11 +67,24 @@ if ([string]::IsNullOrWhiteSpace($env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY)) {
 docker build --target web `
   --build-arg NEXT_PUBLIC_SUPABASE_URL `
   --build-arg NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY `
-  --tag unitrack-web:local-auth-step3d-origin .
+  --tag unitrack-web:local-auth-step3e-reservations .
 if ($LASTEXITCODE -ne 0) { throw 'Web image build failed.' }
 
-minikube -p minikube image load unitrack-web:local-auth-step3d-origin --daemon --pull=false
+minikube -p minikube image load unitrack-web:local-auth-step3e-reservations --daemon --pull=false
 if ($LASTEXITCODE -ne 0) { throw 'Minikube image import failed.' }
+```
+
+`step3e-reservations` is also a local-only tag. Build Web and Loans from the
+same revision so they use compatible shared reservation contracts. Build and
+load Loans, then roll it out before Web so the Student dashboard can read its
+reservations when the new Web Pod starts serving traffic.
+
+```powershell
+docker build --target loans --tag unitrack-loans:step3e-reservations .
+if ($LASTEXITCODE -ne 0) { throw 'Loans image build failed.' }
+
+minikube -p minikube image load unitrack-loans:step3e-reservations --daemon --pull=false
+if ($LASTEXITCODE -ne 0) { throw 'Minikube Loans image import failed.' }
 ```
 
 Use a fresh local tag and update the overlay to match when replacing an existing
