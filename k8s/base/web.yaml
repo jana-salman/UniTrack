@@ -19,11 +19,20 @@ spec:
               containerPort: 3000
           env:
             - name: USERS_SERVICE_URL
-              value: http://users:3001
+              valueFrom:
+                configMapKeyRef:
+                  name: unitrack-service-urls
+                  key: USERS_SERVICE_URL
             - name: EQUIPMENT_SERVICE_URL
-              value: http://equipment:3002
+              valueFrom:
+                configMapKeyRef:
+                  name: unitrack-service-urls
+                  key: EQUIPMENT_SERVICE_URL
             - name: LOANS_SERVICE_URL
-              value: http://loans:3003
+              valueFrom:
+                configMapKeyRef:
+                  name: unitrack-service-urls
+                  key: LOANS_SERVICE_URL
 ---
 apiVersion: v1
 kind: Service

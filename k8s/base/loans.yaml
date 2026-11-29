@@ -19,9 +19,15 @@ spec:
               containerPort: 3003
           env:
             - name: USERS_SERVICE_URL
-              value: http://users:3001
+              valueFrom:
+                configMapKeyRef:
+                  name: unitrack-service-urls
+                  key: USERS_SERVICE_URL
             - name: EQUIPMENT_SERVICE_URL
-              value: http://equipment:3002
+              valueFrom:
+                configMapKeyRef:
+                  name: unitrack-service-urls
+                  key: EQUIPMENT_SERVICE_URL
 ---
 apiVersion: v1
 kind: Service

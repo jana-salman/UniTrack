@@ -9,6 +9,13 @@ resources:
   - equipment.yaml
   - loans.yaml
 
+configMapGenerator:
+  - name: unitrack-service-urls
+    literals:
+      - USERS_SERVICE_URL=http://users:3001
+      - EQUIPMENT_SERVICE_URL=http://equipment:3002
+      - LOANS_SERVICE_URL=http://loans:3003
+
 patches:
   - path: deployment-defaults.yaml
     target:
