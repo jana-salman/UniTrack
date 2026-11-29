@@ -17,6 +17,7 @@ import {
 import type { BorrowerIdentityState, HandoverView } from "@/lib/handover-view";
 import { createServiceCaller } from "./call-service";
 import { callLoans, trustedIdentity } from "./loans";
+import { isTrustedWriteOrigin } from "./write-origin";
 
 const noStore = (rid?: string) => ({ "Cache-Control": "private, no-store", ...(rid ? { "X-Request-Id": rid } : {}) });
 type Action = "details" | "submit" | "recover" | "interrupted";
@@ -41,8 +42,7 @@ export async function forwardHandover(request: Request, reservationId: string | 
 
     const path = "/handover/" + encodeURIComponent(reservationId ?? "");
     if (action === "submit" || action === "recover") {
-      const origin = request.headers.get("origin");
-      if (origin && origin !== new URL(request.url).origin) return Response.json({ error: "Request origin is not permitted." }, { status: 403, headers: noStore() });
+      if (!isTrustedWriteOrigin(request)) return Response.json({ error: "Request origin is not permitted." }, { status: 403, headers: noStore() });
       let body: unknown = {};
       if (action === "submit") { try { body = await request.json(); } catch { body = null; } }
       const response = await callLoans(action === "recover" ? path + "/recover" : path, identity, { method: "POST", body });

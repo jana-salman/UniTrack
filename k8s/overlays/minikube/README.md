@@ -2,7 +2,7 @@
 
 This overlay configures the `unitrack` namespace for local integration. It
 inherits the three backend smoke images from `../../base` and selects
-`unitrack-web:local-auth-test` for browser sign-in. Verify the disposable
+`unitrack-web:local-auth-step3d-origin` for browser sign-in. Verify the disposable
 database, its restricted runtime logins, and the required Secrets before
 applying. The local Auth service and disposable UniTrack PostgreSQL database
 are separate dependencies.
@@ -52,7 +52,7 @@ and extract only the publishable key. CLI status can also contain credentials.
 
 The commands below use the local gateway route verified with the Docker Desktop
 Minikube profile. Next.js embeds the named public settings at build time.
-`local-auth-test` is a local-only tag. On another computer, rebuild it using
+`local-auth-step3d-origin` is a local-only tag. On another computer, rebuild it using
 that computer's isolated Auth project's publishable key and load it into its
 Minikube image store before applying the overlay. The base uses
 `imagePullPolicy: Never`, so Kubernetes expects the image to be present locally.
@@ -66,10 +66,10 @@ if ([string]::IsNullOrWhiteSpace($env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY)) {
 docker build --target web `
   --build-arg NEXT_PUBLIC_SUPABASE_URL `
   --build-arg NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY `
-  --tag unitrack-web:local-auth-test .
+  --tag unitrack-web:local-auth-step3d-origin .
 if ($LASTEXITCODE -ne 0) { throw 'Web image build failed.' }
 
-minikube -p minikube image load unitrack-web:local-auth-test --daemon --pull=false
+minikube -p minikube image load unitrack-web:local-auth-step3d-origin --daemon --pull=false
 if ($LASTEXITCODE -ne 0) { throw 'Minikube image import failed.' }
 ```
 
@@ -89,7 +89,11 @@ kubectl --context=minikube apply --dry-run=server --validate=strict -k k8s/overl
 
 For browser verification, port-forward the Web Service with
 `kubectl --context=minikube -n unitrack port-forward service/web 4300:3000`
-and open `http://localhost:4300`. The browser sends the login form to Web.
+and open `http://localhost:4300`. The Web Pod's server-side
+`PUBLIC_WEB_ORIGIN` must match this exact origin for reservation, handover,
+handover recovery, and return writes. If the local port changes, update the
+Web environment value in `runtime-env.yaml` to match before testing writes.
+The browser sends the login form to Web.
 The Web server reaches Supabase Auth and uses the Users service to check that
 the authenticated UUID and email match an active UniTrack profile. Use synthetic
 accounts from the isolated Auth project with emails under `mail.aub.edu` or

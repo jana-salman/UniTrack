@@ -16,6 +16,7 @@ import {
   type UserIdentity,
 } from "@unitrack/contracts";
 import { createServiceCaller } from "./call-service";
+import { isTrustedWriteOrigin } from "./write-origin";
 
 export async function trustedIdentity(request: Request): Promise<UserIdentity> {
   const profile = await getAuthenticatedProfile();
@@ -29,8 +30,7 @@ export async function forwardReturn(request: Request, loanId: string): Promise<R
   try {
     const identity = await trustedIdentity(request);
     if (request.method === "POST") {
-      const origin = request.headers.get("origin");
-      if (origin && origin !== new URL(request.url).origin) return Response.json({ error: "Request origin is not permitted." }, { status: 403 });
+      if (!isTrustedWriteOrigin(request)) return Response.json({ error: "Request origin is not permitted." }, { status: 403 });
       let body: unknown;
       try { body = await request.json(); } catch { body = null; }
       const response = await callLoans("/returns/" + encodeURIComponent(loanId), identity, { method: "POST", body });
@@ -111,8 +111,7 @@ export async function forwardReservation(request: Request): Promise<Response> {
   try {
     const identity = await trustedIdentity(request);
     if (identity.role !== "student") return Response.json({ error: "Permission denied.", code: "forbidden" }, { status: 403 });
-    const origin = request.headers.get("origin");
-    if (origin && origin !== new URL(request.url).origin) return Response.json({ error: "Request origin is not permitted.", code: "forbidden" }, { status: 403 });
+    if (!isTrustedWriteOrigin(request)) return Response.json({ error: "Request origin is not permitted.", code: "forbidden" }, { status: 403 });
     const body: unknown = await request.json().catch(() => null);
     const response = await callLoans("/reservations", identity, { method: "POST", body });
     if (!response.ok) return privateResponse(response);
