@@ -341,6 +341,32 @@ function New-ReleaseOverlay($Directory, $Images) {
     Write-Text (Join-Path $Directory 'rendered.yaml') ($rendered + $newline)
 }
 
+function Read-ArchiveBlob($Archive, $Digest, $Name) {
+    if ([string]$Digest -cnotmatch '^sha256:[a-f0-9]{64}$') { throw "Invalid $Name archive descriptor digest." }
+    Invoke-Tool tar @('-xOf', $Archive, "blobs/sha256/$($Digest.Substring(7))") "Read $Name archive metadata" | ConvertFrom-Json
+}
+
+function Get-ArchiveConfigDigest($Archive, $Name, $ExpectedDigest) {
+    $index = Invoke-Tool tar @('-xOf', $Archive, 'index.json') "Read $Name archive index" | ConvertFrom-Json
+    $roots = @($index.manifests | Where-Object { -not $ExpectedDigest -or $_.digest -ceq $ExpectedDigest })
+    if ($roots.Count -ne 1) { throw "Docker export does not identify a unique $Name image at the expected digest." }
+
+    $descriptor = $roots[0]
+    $manifest = Read-ArchiveBlob $Archive $descriptor.digest $Name
+    if ($descriptor.mediaType -cin @('application/vnd.oci.image.index.v1+json', 'application/vnd.docker.distribution.manifest.list.v2+json')) {
+        $platforms = @($manifest.manifests | Where-Object { $_.platform.os -ceq 'linux' -and $_.platform.architecture -ceq 'amd64' })
+        if ($platforms.Count -ne 1) { throw "Expected one linux/amd64 manifest in the $Name archive." }
+        $descriptor = $platforms[0]
+        $manifest = Read-ArchiveBlob $Archive $descriptor.digest $Name
+    }
+
+    if ($descriptor.mediaType -cnotin @('application/vnd.oci.image.manifest.v1+json', 'application/vnd.docker.distribution.manifest.v2+json') -or
+        [string]$manifest.config.digest -cnotmatch '^sha256:[a-f0-9]{64}$') {
+        throw "Invalid image config digest in the $Name archive."
+    }
+    $manifest.config.digest
+}
+
 function Import-Backend($Name, $Reference, $Revision) {
     Invoke-Docker @('pull', '--platform', 'linux/amd64', $Reference) "Pull approved $Name digest" 600 | Out-Null
     $local = @(Invoke-Docker @('image', 'inspect', $Reference) "Inspect pulled $Name image" | ConvertFrom-Json)[0]
@@ -353,13 +379,12 @@ function Import-Backend($Name, $Reference, $Revision) {
     $remote = "/tmp/$leaf"
     $package, $digest = $Reference -split '@', 2
     Invoke-Docker @('image', 'save', '--output', $archive, $Reference) "Export $Name digest" 300 | Out-Null
-    $index = Invoke-Tool tar @('-xOf', $archive, 'index.json') "Read $Name archive index" | ConvertFrom-Json
-    if ($digest -cnotin $index.manifests.digest) { throw "Docker export lost the $Name digest. Check the Docker containerd image store." }
+    $configDigest = Get-ArchiveConfigDigest $archive $Name $digest
     try {
         Invoke-Tool minikube @('-p', 'minikube', 'cp', $archive, "minikube:$remote") "Transfer $Name image" 300 | Out-Null
         Invoke-Node "sudo ctr -n k8s.io images import --local --platform linux/amd64 --digests --base-name $package $remote" "Import $Name digest" 300 | Out-Null
         $runtime = Get-RuntimeImage $Reference
-        if ($runtime.id -cne $local.Id) { throw "Imported $Name image config differs from the verified Docker image." }
+        if ($runtime.id -cne $configDigest) { throw "Imported $Name image config differs from the verified Docker image." }
         return $runtime
     } finally {
         try { Invoke-Node "sudo rm -f -- $remote" "Remove temporary $Name image archive" | Out-Null }
@@ -384,9 +409,15 @@ function Build-Web($Revision, $Reference) {
     Invoke-Docker @('run', '--rm', '--network', 'none', '-i', '--entrypoint', 'node', $Reference, '-', 'web') 'Verify offline Web runtime' 60 $verifier | Out-Null
     $webArchive = Join-Path $scratch 'web.tar'
     Invoke-Docker @('image', 'save', '--output', $webArchive, $Reference) 'Export verified Web image' 300 | Out-Null
+    $descriptorDigest = $local.Descriptor.digest
+    $configDigest = Get-ArchiveConfigDigest $webArchive 'web' $descriptorDigest
+    # Earlier Docker versions report the config digest as Id without a descriptor.
+    if (-not $descriptorDigest -and $local.Id -cne $configDigest) {
+        throw 'Web archive config differs from the verified local build.'
+    }
     Invoke-Tool minikube @('-p', 'minikube', 'image', 'load', $webArchive, '--pull=false') 'Load local Web image' 300 | Out-Null
     $runtime = Get-RuntimeImage "docker.io/library/$Reference"
-    if ($runtime.id -cne $local.Id) { throw 'Imported Web image differs from the verified local build.' }
+    if ($runtime.id -cne $configDigest) { throw 'Imported Web image config differs from the verified local build.' }
     return $runtime
 }
 
