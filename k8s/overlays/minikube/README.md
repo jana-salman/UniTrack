@@ -2,7 +2,7 @@
 
 For operator-controlled local rollouts, see the [Step 4C.2 automation runbook](../../../docs/minikube-deployment-automation.md). The manual procedure below remains available for setup and recovery.
 
-This overlay pins Users, Equipment, and Loans to the private GHCR digests
+This overlay pins Users, Equipment, and Loans to the historical GHCR digests
 listed in `kustomization.yaml` for the `unitrack` namespace. These images came
 from source revision `6fd621a08dd1aa2d7226afb254410fe4d3853ccd` in
 [Actions run 46289628030](https://github.com/jana-salman/UniTrack/actions/runs/46289628030).
@@ -48,7 +48,7 @@ Keep credentials out of Git, build arguments, command history, and printed
 manifests. Web uses Supabase's public URL and publishable key and has no
 `DATABASE_URL`.
 
-## Load the private backends
+## Load the pinned backends
 
 The SHA-256 after `@` identifies the exact registry manifest even if a tag
 moves. Copy each `newName` and `digest` from `kustomization.yaml` and join

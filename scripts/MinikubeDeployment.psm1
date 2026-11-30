@@ -65,12 +65,22 @@ function Read-Release($Path) {
     if (@($release.images.PSObject.Properties.Name).Count -ne 3) {
         throw 'Release metadata must contain exactly the three backend images.'
     }
+    $legacy = $release.images.users -is [string] -and $release.images.users.StartsWith('ghcr.io/jana-salman/unitrack-users@')
+    $prefix = if ($legacy) { 'unitrack' } else { 'unitrack-private' }
     foreach ($name in @('users', 'equipment', 'loans')) {
         if ($release.images.$name -isnot [string] -or
-            $release.images.$name -cnotmatch "^ghcr\.io/jana-salman/unitrack-$name@sha256:[a-f0-9]{64}$") {
-            throw "Release image for $name must be an exact digest in the approved GHCR package."
+            $release.images.$name -cnotmatch "\Aghcr\.io/jana-salman/$prefix-$name@sha256:[a-f0-9]{64}\z") {
+            throw "Release image for $name must be an exact digest in the approved GHCR package family."
         }
     }
+    if ($legacy) {
+        $historical = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'releases/step4c1.json') -Raw | ConvertFrom-Json
+        if ($release.revision -cne $historical.revision -or $release.runId -ne $historical.runId -or $release.attempt -ne $historical.attempt -or
+            @('users', 'equipment', 'loans').Where({ $release.images.$_ -cne $historical.images.$_ }).Count) {
+            throw 'Only the existing Step 4C.1 release may use the historical public packages.'
+        }
+    }
+    $release | Add-Member -NotePropertyName LegacyPublic -NotePropertyValue $legacy -Force
     return $release
 }
 
@@ -82,9 +92,11 @@ function Get-CiMetadata($Path) {
 }
 
 function Assert-CiRelease($Release) {
+    $event = if ($Release.LegacyPublic) { 'push' } else { 'workflow_dispatch' }
+    $publishJob = if ($Release.LegacyPublic) { ' image' } else { ' private image' }
     $base = "runs/$($Release.runId)/attempts/$($Release.attempt)"
     $run = Get-CiMetadata $base
-    if ($run.head_sha -cne $Release.revision -or $run.event -cne 'push' -or
+    if ($run.head_sha -cne $Release.revision -or $run.event -cne $event -or
         $run.head_branch -cne 'main' -or $run.repository.full_name -ine $script:repository -or
         $run.head_repository.full_name -ine $script:repository -or
         $run.path -cne '.github/workflows/unitrack-ci.yml' -or $run.conclusion -cne 'success' -or
@@ -92,8 +104,8 @@ function Assert-CiRelease($Release) {
         throw 'The selected CI attempt is not a successful UniTrack main release for the requested revision.'
     }
     $jobs = (Get-CiMetadata "$base/jobs").jobs
-    foreach ($jobName in @('Test, lint, type-check, and build', 'Publish users image',
-            'Publish equipment image', 'Publish loans image', 'Publish web image')) {
+    $requiredJobs = @('Test, lint, type-check, and build') + ('users','equipment','loans','web' | ForEach-Object { "Publish $_$publishJob" })
+    foreach ($jobName in $requiredJobs) {
         if (@($jobs | Where-Object { $_.name -ceq $jobName -and $_.conclusion -ceq 'success' }).Count -ne 1) {
             throw "Required CI job did not succeed in the selected attempt: $jobName."
         }
@@ -112,6 +124,13 @@ function Assert-RegistryRelease($Release) {
     foreach ($name in @('users', 'equipment', 'loans')) {
         $reference = $Release.images.$name
         $package, $digest = $reference -split '@', 2
+        if (-not $Release.LegacyPublic) {
+            $discard = if ([Environment]::OSVersion.Platform -eq 'Win32NT') { 'NUL' } else { '/dev/null' }
+            $status = Invoke-Tool curl @('--disable', '--silent', '--show-error', '--max-time', '15',
+                '--output', $discard, '--write-out', '%{http_code}', '--get', '--data-urlencode', 'service=ghcr.io',
+                '--data-urlencode', "scope=repository:$($package.Substring(8)):pull", 'https://ghcr.io/token') "Check anonymous GHCR access for $name"
+            if ($status -cnotin @('401', '403')) { throw "GHCR did not deny anonymous pulls for $name." }
+        }
         $tag = "$($package):sha-$($Release.revision)-run-$($Release.runId)-$($Release.attempt)"
         $published = Invoke-Docker @('buildx', 'imagetools', 'inspect', '--format', '{{.Manifest.Digest}}', $tag) "GHCR metadata for $name (check approved read-only login)"
         if ($published -cne $digest) { throw "CI version tag and approved digest differ for $name." }
