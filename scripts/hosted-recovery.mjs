@@ -165,6 +165,11 @@ async function main(signal) {
         await new Promise((resolve) => setTimeout(resolve, 1000));
       }
     }
+    // Policies can name these roles even when ACL restoration is skipped.
+    const placeholderRoles = ['anon', 'authenticated', 'service_role',
+      'unitrack_users_service', 'unitrack_equipment_service', 'unitrack_loans_service'];
+    docker('exec', id, 'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-h', '/var/run/postgresql', '-U', 'postgres',
+      '-d', 'postgres', '-c', placeholderRoles.map((role) => `CREATE ROLE "${role}" NOLOGIN;`).join(' '));
     // The target uses only the container's Unix socket and receives no mounts or remote endpoints.
     await transfer(decrypt, ['docker', '--context', 'desktop-linux', 'exec', '-i', id, 'pg_restore',
       '--exit-on-error', '--single-transaction', '--no-owner', '--no-privileges',
