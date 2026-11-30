@@ -64,7 +64,16 @@ def audit_layer(stream):
     with tarfile.open(fileobj=stream, mode="r|*") as layer:
         for member in layer:
             paths = (member.name, member.linkname)
-            if any(SENSITIVE_NAMES.search(part) for path in paths for part in PurePosixPath(path).parts):
+            # The pinned official Node image ships this empty npm config.
+            empty_bundled_npm_config = (
+                member.isfile()
+                and member.size == 0
+                and not member.linkname
+                and member.name.removeprefix("./") == "usr/local/lib/node_modules/npm/.npmrc"
+            )
+            if not empty_bundled_npm_config and any(
+                SENSITIVE_NAMES.search(part) for path in paths for part in PurePosixPath(path).parts
+            ):
                 raise AuditError("Potential credential or backup path detected")
             audit_bytes(json.dumps([paths, member.pax_headers]).encode())
             if member.isfile():

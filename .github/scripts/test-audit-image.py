@@ -80,6 +80,13 @@ class ImageAuditTest(unittest.TestCase):
         with self.assertRaisesRegex(AuditError, "backup path"):
             self.check_archive([tar_bytes([("app/.env.local", b"")])])
 
+    def test_only_empty_bundled_npm_config_is_allowed(self):
+        path = "usr/local/lib/node_modules/npm/.npmrc"
+        self.assertEqual(self.check_archive([tar_bytes([(path, b"")])]), 1)
+        for candidate, content in [(path, b"registry=fixture"), ("app/.npmrc", b"")]:
+            with self.subTest(path=candidate), self.assertRaisesRegex(AuditError, "credential or backup path"):
+                self.check_archive([tar_bytes([(candidate, content)])])
+
     def test_runtime_credential_configuration(self):
         with self.assertRaisesRegex(AuditError, "runtime environment key"):
             self.check_archive([tar_bytes([])], ["DATABASE_URL=fixture"])
