@@ -38,6 +38,31 @@ jobs:
       - name: Test public image audit
         run: python3 .github/scripts/test-audit-image.py
 
+      - name: Identify flagged filenames in the pinned public Node image
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          archive=$(mktemp "$RUNNER_TEMP/unitrack-node-forensic.XXXXXXXX")
+          trap 'rm -f -- "$archive"' EXIT
+          reference=$(awk '$1=="FROM" && $4=="node-base" {print $2; exit}' Dockerfile)
+          docker pull --platform linux/amd64 "$reference" >/dev/null
+          docker image save --output "$archive" "$reference"
+          python3 - "$archive" <<'PY'
+          import hashlib, json, runpy, sys, tarfile
+          from pathlib import PurePosixPath
+          names = runpy.run_path(".github/scripts/audit-image.py")["SENSITIVE_NAMES"]
+          with tarfile.open(sys.argv[1]) as archive:
+              record = json.load(archive.extractfile("manifest.json"))[0]
+              for i, layer in enumerate(record["Layers"], 1):
+                  with tarfile.open(fileobj=archive.extractfile(layer), mode="r|*") as files:
+                      for member in files:
+                          if any(names.search(part) for part in PurePosixPath(member.name).parts):
+                              content = files.extractfile(member).read() if member.isfile() else b""
+                              is_comments_only = all(not line.strip() or line.lstrip().startswith((b"#", b";"))
+                                                     for line in content.splitlines())
+                              print(i, repr(member.name), member.size, hashlib.sha256(content).hexdigest(), is_comments_only)
+          PY
+
       - name: Build shared packages
         run: npm run build:packages
 
