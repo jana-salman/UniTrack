@@ -1,3 +1,11 @@
+function Assert-OriginalHostedProject($Revision) {
+    $template = Invoke-Tool git @('show', "${Revision}:apps/web/.env.example") 'Read approved Web Auth template'
+    $original = [regex]::Match($template, '(?m)^NEXT_PUBLIC_SUPABASE_URL=https://([a-z0-9]{20})\.supabase\.co/?\r?$')
+    if (-not $original.Success -or $original.Groups[1].Value -cne $HostedProjectRef) {
+        throw 'The hosted project does not match the approved Web Auth template.'
+    }
+}
+
 function Assert-HostedAuthOrigin($Url, $ProjectRef, $PoolerHost) {
     if ($ProjectRef -cnotmatch '^[a-z0-9]{20}$' -or
         $PoolerHost -cnotmatch '^[a-z0-9-]+\.pooler\.supabase\.com$' -or

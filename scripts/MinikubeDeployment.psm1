@@ -578,15 +578,8 @@ function Invoke-UniTrackDeployment {
         $checks = @(
             { New-ReleaseOverlay $scratch $images }
 
-            {
-                Assert-Target
-                Assert-AuthConfiguration
-                if ($Environment -eq 'Hosted') {
-                    Assert-HostedSecrets
-                    $authProbe = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'check-hosted-auth.cjs') -Raw
-                    Invoke-Tool node @('-e', $authProbe, $env:NEXT_PUBLIC_SUPABASE_URL) 'Verify hosted Auth public key and TLS' 15 $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY | Out-Null
-                }
-            }
+            { Assert-Target }
+            { Assert-AuthConfiguration }
             { Invoke-Tool git @('merge-base', '--is-ancestor', $release.revision, 'refs/remotes/origin/main') 'Verify approved revision is present on origin/main' | Out-Null }
             { Assert-CiRelease $release }
             {
@@ -601,6 +594,12 @@ function Invoke-UniTrackDeployment {
             try { & $check } catch { Get-SafeFailure $_ }
         }
         if ($preflightErrors) { throw ('Preflight failed:' + [Environment]::NewLine + ($preflightErrors -join [Environment]::NewLine)) }
+        if ($Environment -eq 'Hosted') {
+            Assert-OriginalHostedProject $release.revision
+            Assert-HostedSecrets
+            $authProbe = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'check-hosted-auth.cjs') -Raw
+            Invoke-Tool node @('-e', $authProbe, $env:NEXT_PUBLIC_SUPABASE_URL) 'Verify hosted Auth public key and TLS' 15 $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY | Out-Null
+        }
         if ($HostedBootstrap) {
             if (Invoke-Kube @('get', 'deployments', '-o', 'name') 'Check hosted namespace is empty of Deployments') {
                 throw 'Hosted bootstrap requires a namespace without Deployments.'

@@ -87,6 +87,9 @@ $failed = 0
     function script:Invoke-Tool {
         param($Tool, [string[]]$Arguments, $Action, [int]$Seconds = 30, [string]$InputText)
         $script:state.calls.Add("$Tool $($Arguments -join ' ')")
+        if ($Tool -eq 'git' -and $Action -eq 'Read approved Web Auth template') {
+            return 'NEXT_PUBLIC_SUPABASE_URL=https://abcdefghijklmnopqrst.supabase.co'
+        }
         if ($Tool -eq 'git' -or ($Tool -eq 'kubectl' -and $Arguments[0] -eq 'kustomize') -or
             ($Tool -eq 'tar' -and $Arguments[0] -eq '-xf')) {
             return (& $script:realTool $Tool $Arguments $Action $Seconds $InputText)
@@ -412,7 +415,9 @@ try {
         $params = New-HostedParameters
         $env:NEXT_PUBLIC_SUPABASE_URL = 'https://zyxwvutsrqponmlkjihg.supabase.co'
         Expect-Error { Invoke-UniTrackDeployment @params } 'approved hosted project ref'
-        Assert-True (-not ((Get-State).calls -match '^node ')) 'A mismatched hosted Auth origin was contacted.'
+        $params.HostedProjectRef = 'zyxwvutsrqponmlkjihg'
+        Expect-Error { Invoke-UniTrackDeployment @params } 'does not match the approved Web Auth template'
+        Assert-True (-not ((Get-State).calls -match '^node | get secret/')) 'A mismatched hosted Auth origin was contacted.'
         Configure { Reset-Fixture }
         $env:NEXT_PUBLIC_SUPABASE_URL = 'https://abcdefghijklmnopqrst.supabase.co'
         Expect-Error { Invoke-UniTrackDeployment } 'requires the isolated local Auth'
