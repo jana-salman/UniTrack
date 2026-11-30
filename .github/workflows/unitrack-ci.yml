@@ -74,12 +74,13 @@ jobs:
         run: npm run build --workspace=@unitrack/loans
 
   publish:
-    name: Publish ${{ matrix.target }} private image
+    name: Publish ${{ matrix.target }} private image (${{ vars.UNITRACK_GHCR_PACKAGE_PREFIX }}-${{ matrix.target }})
     needs: validate
     if: >-
       ${{ success() && github.event_name == 'workflow_dispatch' &&
           github.ref == 'refs/heads/main' && github.repository == 'jana-salman/UniTrack' &&
-          vars.UNITRACK_GHCR_APPROVED_SHA == github.sha }}
+          vars.UNITRACK_GHCR_APPROVED_SHA == github.sha &&
+          vars.UNITRACK_GHCR_PACKAGE_PREFIX != '' && vars.UNITRACK_GHCR_BOOTSTRAP_DIGEST != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -105,7 +106,8 @@ jobs:
             tag_prefix: sha
             description: UniTrack Loans service
     env:
-      IMAGE_REF: ghcr.io/jana-salman/unitrack-private-${{ matrix.target }}:${{ matrix.tag_prefix }}-${{ github.sha }}-run-${{ github.run_id }}-${{ github.run_attempt }}
+      IMAGE_REF: ghcr.io/jana-salman/${{ vars.UNITRACK_GHCR_PACKAGE_PREFIX }}-${{ matrix.target }}:${{ matrix.tag_prefix }}-${{ github.sha }}-run-${{ github.run_id }}-${{ github.run_attempt }}
+      BOOTSTRAP_DIGEST: ${{ vars.UNITRACK_GHCR_BOOTSTRAP_DIGEST }}
       TARGET: ${{ matrix.target }}
       DOCKER_BUILD_RECORD_UPLOAD: "false"
 
@@ -158,6 +160,7 @@ jobs:
       - name: Push image and verify private registry digest
         shell: bash
         run: |
+          bash .github/scripts/assert-private-ghcr.sh "${IMAGE_REF%:*}" "$BOOTSTRAP_DIGEST"
           docker push "$IMAGE_REF"
           bash .github/scripts/assert-private-ghcr.sh "${IMAGE_REF%:*}"
           digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE_REF")

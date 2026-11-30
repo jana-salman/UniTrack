@@ -44,14 +44,14 @@ The default approval record in [step4c1.json](../scripts/releases/step4c1.json) 
   "runId": "<Actions run ID>",
   "attempt": 1,
   "images": {
-    "users": "ghcr.io/jana-salman/unitrack-private-users@sha256:<64 lowercase hexadecimal characters>",
-    "equipment": "ghcr.io/jana-salman/unitrack-private-equipment@sha256:<64 lowercase hexadecimal characters>",
-    "loans": "ghcr.io/jana-salman/unitrack-private-loans@sha256:<64 lowercase hexadecimal characters>"
+    "users": "ghcr.io/jana-salman/<approved-prefix>-users@sha256:<64 lowercase hexadecimal characters>",
+    "equipment": "ghcr.io/jana-salman/<approved-prefix>-equipment@sha256:<64 lowercase hexadecimal characters>",
+    "loans": "ghcr.io/jana-salman/<approved-prefix>-loans@sha256:<64 lowercase hexadecimal characters>"
   }
 }
 ~~~
 
-Fetch origin/main first. The script verifies local Git ancestry and queries GitHub for the specific successful run attempt and validation and publishing jobs. New releases must use only the private package family. The script requires anonymous access to be denied and compares each CI version tag digest with the corresponding approved immutable reference. It then reads the immutable image's OCI source, revision, target, OS, and architecture metadata directly from GHCR. Apply verifies the pulled image again and checks that the archive and Minikube CRI resolve the expected identity. A missing, deleted, or moved tag fails preflight. This provenance check relies on GitHub Actions metadata, the reviewed run summaries, and trusted GHCR package writers. The workflow does not publish a signed digest attestation. A version tag serves as a metadata cross-check and is never used for a pull or a Kubernetes update.
+Fetch origin/main first. The script verifies local Git ancestry and queries GitHub for the specific successful run attempt and validation and publishing jobs. New releases must use one owner-approved private package family whose prefix starts with unitrack-ghcr-. The workflow job names must identify that same family. The script requires anonymous access to be denied and compares each CI version tag digest with the corresponding approved immutable reference. It then reads the immutable image's OCI source, revision, target, OS, and architecture metadata directly from GHCR. Apply verifies the pulled image again and checks that the archive and Minikube CRI resolve the expected identity. A missing, deleted, or moved tag fails preflight. This provenance check relies on GitHub Actions metadata, the reviewed run summaries, and trusted GHCR package writers. The workflow does not publish a signed digest attestation. A version tag serves as a metadata cross-check and is never used for a pull or a Kubernetes update.
 
 ## Run dry run and Apply
 
