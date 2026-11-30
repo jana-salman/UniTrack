@@ -20,6 +20,19 @@ Users, Equipment, and Loans each connect to the same database as different login
 6. For each selected runtime login, confirm it has only its matching service-group role and no privileged role flags or ownership. Confirm application privileges and RLS together. The approved role names are `unitrack_<service>_runtime` or `unitrack_<service>_dev`. Use the owner-approved selection, with distinct credentials across the three services. An administrator or Supabase API service key is unsuitable.
 7. Users and Equipment use the shared transaction pooler on 6543. Loans uses the shared session pooler on 5432 because its return Saga holds a session advisory lock across transactions. Run the supplied session probe under the restricted Loans login. Confirm both the Connect panel mode and repeated observations across transactions in one psql session, including under normal connection activity. A stable PID alone does not certify affinity. The read-only probe acquires no advisory locks. [Supabase connection modes](https://supabase.com/docs/guides/database/connecting-to-postgres)
 
+After confirming the baseline catalog, run [hosted-record-integrity-read-only.sql](../database/verification/hosted-record-integrity-read-only.sql) to count invalid roles and reservation windows, duplicate normalized profile emails, missing references, inconsistent loan links or timestamps, and missing return evidence. The last count is a legacy review item. Earlier returns can legitimately lack the evidence required for new returns. Share aggregate results with the team. Keep affected records in the private owner session.
+
+For a preconfigured, authorized libpq service profile, the exact preflight sequence from the repository root is:
+
+```powershell
+psql -X -v ON_ERROR_STOP=1 'service=unitrack_hosted_readonly' -f database/verification/hosted-schema-read-only.sql
+# Continue after checking the schema output for the required tables and columns.
+psql -X -v ON_ERROR_STOP=1 'service=unitrack_hosted_readonly' -f database/verification/hosted-data-preflight-read-only.sql
+psql -X -v ON_ERROR_STOP=1 'service=unitrack_hosted_readonly' -f database/verification/hosted-record-integrity-read-only.sql
+```
+
+The service name is a placeholder for an existing approved connection profile. JS can instead run the same scripts in the original project's SQL Editor. Execute the private six-account query only in an already-authorized session with access to the necessary Auth and profile columns. If those privileges are unavailable, use the owner-run option. Keep the pre-edit account baseline with JS.
+
 Example for the owner to run from the repository root, using the dashboard CA and a password prompt:
 
 ```powershell
