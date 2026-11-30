@@ -35,8 +35,8 @@ jobs:
       - name: Install locked dependencies
         run: npm ci
 
-      - name: Verify GHCR privacy guard with mocked responses
-        run: bash .github/scripts/test-private-ghcr.sh
+      - name: Test public image audit
+        run: python3 .github/scripts/test-audit-image.py
 
       - name: Build shared packages
         run: npm run build:packages
@@ -73,14 +73,37 @@ jobs:
       - name: Build Loans
         run: npm run build --workspace=@unitrack/loans
 
+      - name: Build and audit all four Docker targets without publishing
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          archive=$(mktemp "$RUNNER_TEMP/unitrack-audit.XXXXXXXX")
+          trap 'rm -f -- "$archive"' EXIT
+          findings=0
+          for target in web users equipment loans; do
+            image="ghcr.io/jana-salman/unitrack-$target:audit-$GITHUB_SHA"
+            args=()
+            if [[ "$target" == web ]]; then
+              args+=(--build-arg NEXT_PUBLIC_SUPABASE_URL=https://unitrack-ci.invalid)
+              args+=(--build-arg NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=unitrack-ci-public-placeholder)
+            fi
+            docker build --platform linux/amd64 --target "$target" --tag "$image" \
+              --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --label "org.opencontainers.image.title=UniTrack $target" "${args[@]}" .
+            docker run --rm --network none -i --entrypoint node "$image" - "$target" < .github/scripts/verify-runtime-image.cjs
+            docker image save --output "$archive" "$image"
+            python3 .github/scripts/audit-image.py "$archive" "$image" "$GITHUB_SHA" "$target" || findings=1
+          done
+          exit "$findings"
+
   publish:
-    name: Publish ${{ matrix.target }} private image (${{ vars.UNITRACK_GHCR_PACKAGE_PREFIX }}-${{ matrix.target }})
+    name: Publish ${{ matrix.target }} audited public image
     needs: validate
     if: >-
       ${{ success() && github.event_name == 'workflow_dispatch' &&
           github.ref == 'refs/heads/main' && github.repository == 'jana-salman/UniTrack' &&
-          vars.UNITRACK_GHCR_APPROVED_SHA == github.sha &&
-          vars.UNITRACK_GHCR_PACKAGE_PREFIX != '' && vars.UNITRACK_GHCR_BOOTSTRAP_DIGEST != '' }}
+          vars.UNITRACK_GHCR_APPROVED_SHA == github.sha }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -106,8 +129,7 @@ jobs:
             tag_prefix: sha
             description: UniTrack Loans service
     env:
-      IMAGE_REF: ghcr.io/jana-salman/${{ vars.UNITRACK_GHCR_PACKAGE_PREFIX }}-${{ matrix.target }}:${{ matrix.tag_prefix }}-${{ github.sha }}-run-${{ github.run_id }}-${{ github.run_attempt }}
-      BOOTSTRAP_DIGEST: ${{ vars.UNITRACK_GHCR_BOOTSTRAP_DIGEST }}
+      IMAGE_REF: ghcr.io/jana-salman/unitrack-${{ matrix.target }}:${{ matrix.tag_prefix }}-${{ github.sha }}-run-${{ github.run_id }}-${{ github.run_attempt }}
       TARGET: ${{ matrix.target }}
       DOCKER_BUILD_RECORD_UPLOAD: "false"
 
@@ -146,9 +168,13 @@ jobs:
           test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$IMAGE_REF")" = "$GITHUB_SHA"
           docker run --rm --network none -i --entrypoint node "$IMAGE_REF" - "$TARGET" < .github/scripts/verify-runtime-image.cjs
 
-      - name: Reject packages that allow anonymous pulls
+      - name: Audit exact image config and every layer before public release
         shell: bash
-        run: bash .github/scripts/assert-private-ghcr.sh "${IMAGE_REF%:*}"
+        run: |
+          archive=$(mktemp "$RUNNER_TEMP/unitrack-image.XXXXXXXX")
+          trap 'rm -f -- "$archive"' EXIT
+          docker image save --output "$archive" "$IMAGE_REF"
+          python3 .github/scripts/audit-image.py "$archive" "$IMAGE_REF" "$GITHUB_SHA" "$TARGET"
 
       - name: Sign in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -157,12 +183,10 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push image and verify private registry digest
+      - name: Push audited image and record registry digest
         shell: bash
         run: |
-          bash .github/scripts/assert-private-ghcr.sh "${IMAGE_REF%:*}" "$BOOTSTRAP_DIGEST"
           docker push "$IMAGE_REF"
-          bash .github/scripts/assert-private-ghcr.sh "${IMAGE_REF%:*}"
           digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE_REF")
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           printf '### %s\n\nTag: `%s`\n\nDigest reference: `%s@%s`\n' \

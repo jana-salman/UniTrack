@@ -55,9 +55,14 @@ $failed = 0
         if ($Path.EndsWith('/jobs')) {
             $jobs = @('Test, lint, type-check, and build') + ('users','equipment','loans','web' | ForEach-Object {
                 if ($script:approved.LegacyPublic -or $script:state.legacyCiJobs) { "Publish $_ image" }
-                else { "Publish $_ private image ($($script:approved.PackagePrefix)-$_)" }
+                else { "Publish $_ audited public image" }
             })
-            return @{ jobs = $jobs | ForEach-Object { @{ name = $_; conclusion = 'success' } } }
+            return @{ jobs = $jobs | ForEach-Object { @{
+                name = $_; conclusion = 'success'
+                steps = @(@{ name = 'Audit exact image config and every layer before public release'
+                    conclusion = $(if ($script:state.failedAudit) { 'failure' } else { 'success' })
+                })
+            } } }
         }
         $event = if ($script:approved.LegacyPublic -or $script:state.legacyCiEvent) { 'push' } else { 'workflow_dispatch' }
         @{
@@ -82,10 +87,6 @@ $failed = 0
     function script:Invoke-Tool {
         param($Tool, [string[]]$Arguments, $Action, [int]$Seconds = 30, [string]$InputText)
         $script:state.calls.Add("$Tool $($Arguments -join ' ')")
-        if ($Tool -eq 'curl' -and $Arguments[-1] -ceq 'https://ghcr.io/token') {
-            if ($script:state.anonymousAllowed) { return '200' }
-            return '403'
-        }
         if ($Tool -eq 'git' -or ($Tool -eq 'kubectl' -and $Arguments[0] -eq 'kustomize') -or
             ($Tool -eq 'tar' -and $Arguments[0] -eq '-xf')) {
             return (& $script:realTool $Tool $Arguments $Action $Seconds $InputText)
@@ -97,8 +98,8 @@ $failed = 0
                 'context' { return 'npipe:////./pipe/fixture-docker' }
                 'info' { return 'io.containerd.snapshotter.v1' }
                 'buildx' {
-                    if ($script:state.noRegistry) { throw 'GHCR metadata failed (check approved read-only login).' }
-                    $name = [regex]::Match($reference, 'unitrack-(?:ghcr-[a-z0-9]+-)?(users|equipment|loans)').Groups[1].Value
+                    if ($script:state.noRegistry) { throw 'GHCR tag metadata unavailable.' }
+                    $name = [regex]::Match($reference, 'unitrack-(users|equipment|loans)').Groups[1].Value
                     if ($argsWithoutContext[-2] -eq '{{.Manifest.Digest}}') {
                         if ($script:state.registryMismatch) { return ('sha256:' + ('0' * 64)) }
                         return ($script:approved.images.$name -split '@')[1]
@@ -112,7 +113,7 @@ $failed = 0
                 'build' { $script:state.web = $Arguments[-2]; return '' }
                 'image' {
                     if ($argsWithoutContext[1] -eq 'save') { $script:state.saved = $reference; return '' }
-                    $name = [regex]::Match($reference, 'unitrack-(?:ghcr-[a-z0-9]+-)?(users|equipment|loans|web)').Groups[1].Value
+                    $name = [regex]::Match($reference, 'unitrack-(users|equipment|loans|web)').Groups[1].Value
                     $revision = $script:approved.revision
                     if ($script:state.localRevisionMismatch -ceq $name) { $revision = 'a' * 40 }
                     $descriptor = (Image-Archive $reference).descriptor
@@ -331,9 +332,9 @@ function Get-State { & $module { $script:state } }
 function Configure([scriptblock]$Change) { & $module $Change }
 function Get-Report($Root) { Get-ChildItem -LiteralPath $Root -Filter deployment.json -Recurse | Get-Content -Raw | ConvertFrom-Json }
 
-function New-PrivateReleaseFixture {
-    $path = Join-Path $testRoot 'private-release.json'
-    $release = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'releases/step4c1.json') -Raw).Replace('/unitrack-', '/unitrack-ghcr-fixture-')
+function New-AuditedReleaseFixture {
+    $path = Join-Path $testRoot 'audited-release.json'
+    $release = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'releases/step4c1.json') -Raw).Replace('46289628030', '46289628031')
     $release | Set-Content -LiteralPath $path
     & $module { param($releasePath) $script:approved = Read-Release $releasePath } $path
     $path
@@ -413,35 +414,34 @@ try {
         Configure { $script:state.registryMismatch = $true }
         Expect-Error { Invoke-UniTrackDeployment -Apply } 'version tag and approved digest differ'
     }
-    Run-Test 'private release validates provenance and renders in dry run without writes' {
-        $path = New-PrivateReleaseFixture
+    Run-Test 'audited public release validates provenance and renders in dry run without writes' {
+        $path = New-AuditedReleaseFixture
         $output = Invoke-UniTrackDeployment -ReleasePath $path 6>&1 | Out-String
         $state = Get-State
-        Assert-True ($output -match 'Dry run passed' -and $state.writes.Count -eq 0 -and -not $state.prompted) 'Private release dry run failed or changed state.'
-        Assert-True (@($state.calls -match '^curl .*unitrack-ghcr-fixture-.*ghcr.io/token').Count -eq 3) 'Expected three anonymous-access checks.'
-        Assert-True (@($state.calls -match '^docker .*imagetools .*unitrack-ghcr-fixture-').Count -eq 6) 'Expected private tag and digest metadata checks.'
+        Assert-True ($output -match 'Dry run passed' -and $state.writes.Count -eq 0 -and -not $state.prompted) 'Public release dry run failed or changed state.'
+        Assert-True (@($state.calls -match '^docker .*imagetools .*unitrack-').Count -eq 6) 'Expected tag and digest metadata checks.'
     }
-    Run-Test 'private release rejects anonymous registry access' {
-        $path = New-PrivateReleaseFixture
-        Configure { $script:state.anonymousAllowed = $true }
-        Expect-Error { Invoke-UniTrackDeployment -ReleasePath $path } 'did not deny anonymous pulls'
+    Run-Test 'public release requires a successful image audit in all publication jobs' {
+        $path = New-AuditedReleaseFixture
+        Configure { $script:state.failedAudit = $true }
+        Expect-Error { Invoke-UniTrackDeployment -ReleasePath $path } 'Required image audit did not succeed'
     }
-    Run-Test 'private release requires dispatch provenance and private publication jobs' {
-        $path = New-PrivateReleaseFixture
+    Run-Test 'public release requires approved dispatch provenance and audited publication jobs' {
+        $path = New-AuditedReleaseFixture
         Configure { $script:state.legacyCiEvent = $true }
         Expect-Error { Invoke-UniTrackDeployment -ReleasePath $path } 'not a successful UniTrack main release'
         Configure { $script:state.legacyCiEvent = $false; $script:state.legacyCiJobs = $true }
         Expect-Error { Invoke-UniTrackDeployment -ReleasePath $path } 'Required CI job did not succeed'
     }
-    Run-Test 'mixed public and private references are rejected' {
-        $path = New-PrivateReleaseFixture
-        (Get-Content -LiteralPath $path -Raw).Replace('/unitrack-ghcr-fixture-loans@', '/unitrack-loans@') | Set-Content -LiteralPath $path
-        Expect-Error { Invoke-UniTrackDeployment -ReleasePath $path } 'approved GHCR package family'
+    Run-Test 'an alternate package family is rejected' {
+        $path = New-AuditedReleaseFixture
+        (Get-Content -LiteralPath $path -Raw).Replace('/unitrack-loans@', '/unitrack-ghcr-fixture-loans@') | Set-Content -LiteralPath $path
+        Expect-Error { Invoke-UniTrackDeployment -ReleasePath $path } 'approved GHCR package'
     }
     Run-Test 'exposed first-attempt package family is rejected' {
-        $path = New-PrivateReleaseFixture
-        (Get-Content -LiteralPath $path -Raw).Replace('/unitrack-ghcr-fixture-', '/unitrack-private-') | Set-Content -LiteralPath $path
-        Expect-Error { Invoke-UniTrackDeployment -ReleasePath $path } 'approved GHCR package family'
+        $path = New-AuditedReleaseFixture
+        (Get-Content -LiteralPath $path -Raw).Replace('/unitrack-', '/unitrack-private-') | Set-Content -LiteralPath $path
+        Expect-Error { Invoke-UniTrackDeployment -ReleasePath $path } 'approved GHCR package'
     }
     Run-Test 'historical public refs are accepted only at their existing pins' {
         $path = Join-Path $testRoot 'changed-public.json'
@@ -450,9 +450,9 @@ try {
         $release | ConvertTo-Json | Set-Content -LiteralPath $path
         Expect-Error { Invoke-UniTrackDeployment -ReleasePath $path } 'Only the existing Step 4C.1'
     }
-    Run-Test 'missing registry authentication fails before any mutation' {
+    Run-Test 'unavailable registry metadata fails before any mutation' {
         Configure { $script:state.noRegistry = $true }
-        Expect-Error { Invoke-UniTrackDeployment -Apply } 'read-only login'
+        Expect-Error { Invoke-UniTrackDeployment -Apply } 'tag metadata unavailable'
         Assert-True ((Get-State).writes.Count -eq 0 -and -not (Get-State).prompted) 'Registry failure reached Apply.'
     }
     Run-Test 'missing Web Auth settings fail preflight' {
