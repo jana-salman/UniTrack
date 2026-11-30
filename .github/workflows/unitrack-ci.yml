@@ -97,6 +97,49 @@ jobs:
           done
           exit "$findings"
 
+  historical-audit:
+    name: One-time historical image audit
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Read-only audit of the eight existing release and incident digests
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          archive=$(mktemp "$RUNNER_TEMP/unitrack-historical.XXXXXXXX")
+          trap 'rm -f -- "$archive"' EXIT
+          failures=0
+          index=0
+          while read -r target package digest revision; do
+            index=$((index + 1))
+            reference="ghcr.io/jana-salman/$package@$digest"
+            local_ref="ghcr.io/jana-salman/$package:audit-$index"
+            printf 'Auditing %s at %s\n' "$package" "$digest"
+            if docker pull --platform linux/amd64 "$reference" >/dev/null &&
+               docker image tag "$reference" "$local_ref" &&
+               docker image save --output "$archive" "$local_ref" &&
+               python3 .github/scripts/audit-image.py "$archive" "$local_ref" "$revision" "$target"; then
+              printf 'Read-only historical audit passed: %s\n' "$package"
+            else
+              printf 'Read-only historical audit incomplete: %s\n' "$package"
+              failures=1
+            fi
+          done <<'IMAGES'
+          web unitrack-web sha256:ea388175515d7effb16b53d5aeb04227ae81730c6f04fdd2a89979586cf8b1c8 6fd621a08dd1aa2d7226afb254410fe4d3853ccd
+          users unitrack-users sha256:dfbd697005707360668e5b6d531e8115d145f82830081e8d96b5fef88e5e91b4 6fd621a08dd1aa2d7226afb254410fe4d3853ccd
+          equipment unitrack-equipment sha256:0efd8a22147ea2b5865e86a7f990305ab6b1f645a300cf7f012f07fcd5953aff 6fd621a08dd1aa2d7226afb254410fe4d3853ccd
+          loans unitrack-loans sha256:68ae642a4b4101d22a3f00f8ea681fb42fd58fd262818b572902da386f9fc6ec 6fd621a08dd1aa2d7226afb254410fe4d3853ccd
+          web unitrack-private-web sha256:49b6813861e0ef83917db5fb30f5cce2243d340960630149b90d362c412e193f c1de76b835a9dbabf86360c56705235238e96933
+          users unitrack-private-users sha256:c5e2ec6093731d5d9193e6f49a87acccd25fe89a4d696fed3ea47b4c0f5dd635 c1de76b835a9dbabf86360c56705235238e96933
+          equipment unitrack-private-equipment sha256:d977c4a309fd64b9fd935f1e9e82d7822b8a7e553cde728f55601afee73c98bd c1de76b835a9dbabf86360c56705235238e96933
+          loans unitrack-private-loans sha256:07e741bd54a426c2be1024a38c0f1f7b8e215e09c954a0403b414374bc3dacf6 c1de76b835a9dbabf86360c56705235238e96933
+          IMAGES
+          exit "$failures"
+
   publish:
     name: Publish ${{ matrix.target }} audited public image
     needs: validate
