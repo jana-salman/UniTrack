@@ -33,9 +33,13 @@ Application-specific commands also work through npm run <command> --workspace=@u
 
 Database scripts stay at database/schema.sql, database/triggers.sql, database/seed.sql and database/migrations/. No npm command runs them automatically. Historical database verification instructions are in database/TESTING.md; they include writes and are not part of application verification. No scripts were executed against the database for this move.
 
-## Vercel settings for the four applications
+## Docker and Kubernetes
 
-Apply these manually only after review; this repository task does not change Vercel. All projects use the Next.js preset, framework-default `.next` output, the same supported Node.js version, and **Include source files outside of the Root Directory** enabled. Commands are evaluated from the configured root directory.
+Use the [Minikube deployment runbook](docs/minikube-deployment-automation.md) for local deployments and the [readiness and recovery guide](docs/pre-sprint-3-readiness.md) for disposable database recovery and Auth environment setup.
+
+## Historical Vercel settings for the four applications
+
+These settings record the previous Vercel setup. Use the Docker and Kubernetes runbooks for new deployments. The Vercel projects used the Next.js preset, framework-default `.next` output, the same supported Node.js version, and **Include source files outside of the Root Directory** enabled. Commands were evaluated from the configured root directory.
 
 | Project | Root directory | Install command | Build command |
 | --- | --- | --- | --- |
