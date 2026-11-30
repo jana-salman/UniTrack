@@ -66,7 +66,11 @@ function Read-Release($Path) {
         throw 'Release metadata must contain exactly the three backend images.'
     }
     $legacy = $release.images.users -is [string] -and $release.images.users.StartsWith('ghcr.io/jana-salman/unitrack-users@')
-    $prefix = if ($legacy) { 'unitrack' } else { 'unitrack-private' }
+    $privateFamily = [regex]::Match([string]$release.images.users, '\Aghcr\.io/jana-salman/(unitrack-ghcr-[a-z0-9]{1,20})-users@')
+    if (-not $legacy -and -not $privateFamily.Success) {
+        throw 'The Users image must be an exact digest in an approved GHCR package family.'
+    }
+    $prefix = if ($legacy) { 'unitrack' } else { $privateFamily.Groups[1].Value }
     foreach ($name in @('users', 'equipment', 'loans')) {
         if ($release.images.$name -isnot [string] -or
             $release.images.$name -cnotmatch "\Aghcr\.io/jana-salman/$prefix-$name@sha256:[a-f0-9]{64}\z") {
@@ -81,6 +85,7 @@ function Read-Release($Path) {
         }
     }
     $release | Add-Member -NotePropertyName LegacyPublic -NotePropertyValue $legacy -Force
+    $release | Add-Member -NotePropertyName PackagePrefix -NotePropertyValue $prefix -Force
     return $release
 }
 
@@ -93,7 +98,6 @@ function Get-CiMetadata($Path) {
 
 function Assert-CiRelease($Release) {
     $event = if ($Release.LegacyPublic) { 'push' } else { 'workflow_dispatch' }
-    $publishJob = if ($Release.LegacyPublic) { ' image' } else { ' private image' }
     $base = "runs/$($Release.runId)/attempts/$($Release.attempt)"
     $run = Get-CiMetadata $base
     if ($run.head_sha -cne $Release.revision -or $run.event -cne $event -or
@@ -104,7 +108,10 @@ function Assert-CiRelease($Release) {
         throw 'The selected CI attempt is not a successful UniTrack main release for the requested revision.'
     }
     $jobs = (Get-CiMetadata "$base/jobs").jobs
-    $requiredJobs = @('Test, lint, type-check, and build') + ('users','equipment','loans','web' | ForEach-Object { "Publish $_$publishJob" })
+    $requiredJobs = @('Test, lint, type-check, and build') + ('users','equipment','loans','web' | ForEach-Object {
+        if ($Release.LegacyPublic) { "Publish $_ image" }
+        else { "Publish $_ private image ($($Release.PackagePrefix)-$_)" }
+    })
     foreach ($jobName in $requiredJobs) {
         if (@($jobs | Where-Object { $_.name -ceq $jobName -and $_.conclusion -ceq 'success' }).Count -ne 1) {
             throw "Required CI job did not succeed in the selected attempt: $jobName."
