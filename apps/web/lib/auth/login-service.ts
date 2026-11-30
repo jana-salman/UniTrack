@@ -50,9 +50,9 @@ export async function authenticateWithPassword(
   let user: LoginUser | null;
   try {
     user = await dependencies.signIn(normalizedEmail, password);
-  } catch (error) {
-     logLoginError("signIn", error);
-     return unavailable();
+  } catch {
+    logLoginFailure("signIn");
+    return unavailable();
   }
 
   if (!user) {
@@ -68,9 +68,14 @@ export async function authenticateWithPassword(
   let profile: Profile | null;
   try {
     profile = await dependencies.findProfile(user.id);
-  } catch (error) {
-     logLoginError("signIn", error);
-     return unavailable();
+  } catch {
+    logLoginFailure("findProfile");
+    try {
+      await dependencies.signOut();
+    } catch {
+      logLoginFailure("signOut");
+    }
+    return unavailable();
   }
 
   if (
@@ -108,16 +113,6 @@ function unavailable(): LoginResult {
   );
 }
 
-  function logLoginError(step: "signIn" | "findProfile", error: unknown) {
-    const details = error as {
-      name?: string;
-      message?: string;
-      code?: string;
-    } | null;
-
-    console.error(`login: ${step} failed`, {
-      name: details?.name,
-      code: details?.code,
-      message: details?.message,
-    });
-  }
+function logLoginFailure(step: "signIn" | "findProfile" | "signOut") {
+  console.error(`login: ${step} failed`);
+}

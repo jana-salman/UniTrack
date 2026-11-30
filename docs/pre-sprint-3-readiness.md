@@ -1,0 +1,62 @@
+# Pre-Sprint 3 readiness and local recovery
+
+UniTrack uses four independently deployable Next.js targets. Web (3000) handles browser sessions and gateway requests. Users (3001), Equipment (3002), and Loans (3003) own the relevant business resources. Signed internal requests convey a verified actor, role, and lab. The backends use restricted PostgreSQL roles. Loans needs a direct or session-pooled connection for the session-affinity guarantees documented in the [Minikube overlay](../k8s/overlays/minikube/README.md). Docker and Kubernetes are the team's deployment path. Existing Vercel documentation records historical configuration.
+
+## Auth environments
+
+The configured Supabase project verifies email and password and issues the browser session. The local Users service independently requires an active profile for the Auth UUID and matching normalized email, and supplies role and lab from the application database. A UUID from a different Auth project does not acquire the same identity because the email happens to match. Current production-mode cookies are Secure and HttpOnly, with SameSite Lax. Keep the browser origin consistent across refresh, sign-in, and logout.
+
+### Isolated local Auth
+
+Keep the local project unlinked. Use four existing synthetic users (one for each role), with reserved test aliases such as unitrack-test-student@mail.aub.edu. If a synthetic user is missing, provision it once through the isolated local project's normal admin UI and confirm its UUID there. Store its password privately. Map only synthetic IDs with the recovery workflow below. Build Web with the local Auth origin reachable from inside Minikube and that project's publishable key. The default CI-published Web image contains synthetic compile-time configuration. See the [local deployment runbook](minikube-deployment-automation.md).
+
+### Proposed hosted Auth with disposable application data
+
+This mode requires explicit approval from the hosted project owner before inspection with privileged access or any connection or test. The hosted project would receive password authentication and session traffic over verified HTTPS. Web would receive user-scoped session material, while Users, Equipment, and Loans would continue using local restricted PostgreSQL Secrets and local internal signing credentials. Live sign-in can update hosted Auth session and sign-in metadata. An account owner must enter their own password through the normal login form.
+
+1. Have the owner verify the intended project's HTTPS URL, public publishable key, password provider, and six existing Auth UUIDs and normalized emails in the authorized project dashboard. Verify application roles and labs separately with the owners. Store the reviewed mapping privately. The application overlay currently allows mail.aub.edu and aub.edu.lb.
+2. Obtain approval for a reviewed, additive local-only fixture mapping. The isolated schema's profile ID references a minimal local Auth compatibility row. Provision each approved UUID there and the corresponding active application profile with the verified email, role, and local lab ID. Check for existing UUID or email conflicts and preserve original rows. The synthetic recovery command below deliberately accepts only reserved synthetic aliases and is for the isolated Auth mode.
+3. Build a distinct local Web image from the same approved source revision as the backend images. Supply the approved hosted HTTPS origin and its corresponding public publishable key at build time. Keep backend database Secrets pointed at the disposable database and keep TLS validation enabled. Use the same localhost browser origin as the deployment's PUBLIC_WEB_ORIGIN.
+4. With approval for real hosted sessions, have each account owner sign in, refresh, check their dashboard and forbidden routes, sign out, then verify protected routes reject the signed-out browser. Test writes with disposable application data only. Keep the previous local-Auth Web image available for rollback.
+
+The hosted project, its publishable key, and its six mappings were unavailable for verification during this audit. The design above requires verified access before use.
+
+## Recover an existing disposable Minikube database
+
+Start Docker Desktop, your known local Minikube profile, and your unlinked local Auth project. Keep PostgreSQL on the loopback binding specified by the [database harness](../database/local-test/README.md). If the tmpfs data has been lost, the harness must initialize a fresh, dedicated disposable project and apply its migrations. The harness refuses to reuse an existing project. Inspect old state and obtain approval for any removal or reset. Recovery does not start, recreate, or delete containers or Kubernetes resources.
+
+Before exposing a freshly initialized disposable database to Pods, restore the bootstrap TCP restriction documented in the database harness. Have the local operator ensure the following is the first host rule that can match the bootstrap user in the disposable container's pg_hba.conf. Keep Unix socket administration available and reload PostgreSQL configuration. The check requires this rule to apply to all host addresses.
+
+~~~text
+host all unitrack_local_test all reject
+~~~
+
+Run verify first from the repository root. The Auth HTTP check tests a loopback gateway on port 54321 by default. Specify LocalAuthPort for a different loopback port. The command checks the local Docker context, dedicated Compose labels and loopback PostgreSQL port, local Minikube node identity, synthetic schema markers, and restricted service role memberships. It then verifies rollout status and each active Pod's readiness and /health.
+
+~~~powershell
+.databaselocal-testecover-minikube.ps1
+.databaselocal-testecover-minikube.ps1 -SyntheticProfiles '<private-local-fixture-map.json>'
+~~~
+
+Store the optional map outside Git, with exactly four objects of this shape. Use the exact UUID from the isolated Auth project's dashboard for each synthetic email. The example shows one object and 7001 is the fixed disposable lab used by recovery.
+
+~~~json
+[
+  { "id": "<local-auth-uuid>", "email": "unitrack-test-student@mail.aub.edu", "role": "student" }
+]
+~~~
+
+Once the local target and mapping are verified, opt in to repair with:
+
+~~~powershell
+.databaselocal-testecover-minikube.ps1 -Repair -SyntheticProfiles '<private-local-fixture-map.json>'
+~~~
+
+Repair restores missing standard synthetic service logins and inserts missing local mapped profiles. It may correct the two original harness profiles' legacy test emails when their UUID, role, and lab match. A conflicting existing profile or unexpected membership aborts the transaction. Existing roles, passwords, profiles, and Kubernetes Secrets remain in place. Secret values must match the standard harness logins for newly restored roles. If the deployment uses custom local logins, verify and provision those privately through the local operator. Repair has no Auth-admin access and cannot recreate Auth users, change their UUIDs, or check that a key belongs to the running Auth project. The browser test remains required.
+
+## Acceptance evidence and follow-up
+
+- Workspace tests exercise the role routing, login service, signed gateway and backend permission checks, reservations, handover and return behavior. The isolated PostgreSQL suites exercise the migration, kit, session-affine reservation paths, custody and handover records with restricted roles. Run the browser login and complete operation chain separately with the local fixtures.
+- Check the current main CI run before selecting a release. CI validates pull requests and publishes only after successful main-push validation. At the audited main revision, validation passed but all four publishing jobs stopped at the anonymous-pull protection step. The approved previous manifest references responded successfully to anonymous manifest HEAD checks. Ask the package owner to investigate and restore the intended privacy, then rerun publishing. Package visibility changes require approval.
+- Keep the approved digest-based Minikube workflow. The current local automation tests cover rendering, preflight, rollout, and recovery with simulated external operations. Live acceptance still requires a verified local Docker/Minikube/isolated Auth environment.
+- The audit found development dependency advisories affecting Vitest/tinypool and the lint/test toolchain. Review remediation in a separate change and keep any development test services isolated. The production-only npm audit reported no findings at the audited revision.
