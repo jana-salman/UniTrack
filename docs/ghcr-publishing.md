@@ -1,5 +1,13 @@
 # UniTrack image publishing (Step 4B)
 
+## When existing packages allow anonymous access
+
+GitHub documents that a public package cannot be made private again. The publisher intentionally stops when anonymous access is possible. Preserve existing package names, tags, and digest references while the owner reviews the release path. See [GitHub's package visibility documentation](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility).
+
+1. The owner opens the Packages tab of the publishing account, then Package settings for unitrack-web, unitrack-users, unitrack-equipment, and unitrack-loans. Record the visibility and current digest pins privately. Check the package's Actions access independently of its visibility.
+2. If the packages are public, obtain separate approval for new private names and a migration plan. Keep the current packages and deployed digest references available during migration. A separate reviewed change must coordinate GHCR workflow package names, deployment provenance checks, and release metadata. Grant only the publishing repository the required Actions access and give operators the required read access on the new packages.
+3. After the approved change reaches main, verify that anonymous manifest requests for the new packages are denied, the main-push workflow publishes all four images, and an authorized read-only account can resolve all three backend digests. Verify the new run, source revision, and OCI labels before approving the pins. The CI Web image contains synthetic Auth settings and is for smoke testing.
+
 The `validate` job runs workspace tests, linting, type checks, and production
 builds. On a push to `main` in `jana-salman/UniTrack`, a successful validation
 starts the four `publish` jobs for that commit. Pull requests and manual runs

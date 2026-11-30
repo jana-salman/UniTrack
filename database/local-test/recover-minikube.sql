@@ -35,20 +35,46 @@ BEGIN
 END
 $$;
 
+\if :inspect
+SELECT name FROM (VALUES
+  ('unitrack_users_local'),
+  ('unitrack_equipment_local'),
+  ('unitrack_loans_local')
+) AS expected(name)
+WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = expected.name)
+ORDER BY name;
+\else
 \if :repair
-  \i /workspace/database/local-test/manual_service_logins.sql
+-- The approved passwords never leave PowerShell. Suppress logging of the
+-- client-generated verifiers on this disposable session.
+SET LOCAL log_statement = 'none';
+SET LOCAL log_min_error_statement = 'panic';
+SET LOCAL log_min_duration_statement = -1;
+SET LOCAL log_min_duration_sample = -1;
+SELECT set_config('unitrack.recovery_verifiers', convert_from(decode(:'verifiers','base64'),'UTF8'), true) AS verifier_setting \gset
 \endif
 
 DO $$
 DECLARE
   pair text[];
   valid_roles integer;
+  verifier text;
 BEGIN
   FOREACH pair SLICE 1 IN ARRAY ARRAY[
     ['unitrack_users_local','unitrack_users_service'],
     ['unitrack_equipment_local','unitrack_equipment_service'],
     ['unitrack_loans_local','unitrack_loans_service']
   ] LOOP
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = pair[1]) THEN
+      verifier := current_setting('unitrack.recovery_verifiers', true)::jsonb ->> pair[1];
+      IF verifier IS NULL OR verifier !~ '^SCRAM-SHA-256\$4096:[A-Za-z0-9+/]{22}==\$[A-Za-z0-9+/]{43}=:[A-Za-z0-9+/]{43}=$' THEN
+        RAISE EXCEPTION 'Missing approved credential for a disposable service login';
+      END IF;
+      EXECUTE format(
+        'CREATE ROLE %I LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD %L IN ROLE %I',
+        pair[1], verifier, pair[2]);
+    END IF;
+
     SELECT count(*) INTO valid_roles
     FROM pg_roles AS login
     JOIN pg_auth_members AS membership ON membership.member = login.oid
@@ -56,16 +82,26 @@ BEGIN
     WHERE login.rolname = pair[1] AND parent.rolname = pair[2]
       AND login.rolcanlogin AND login.rolinherit AND NOT login.rolsuper AND NOT login.rolbypassrls
       AND NOT login.rolcreatedb AND NOT login.rolcreaterole AND NOT login.rolreplication
-      AND NOT membership.admin_option
+      AND NOT membership.admin_option AND membership.inherit_option
       AND (SELECT count(*) FROM pg_auth_members WHERE member = login.oid) = 1;
     IF valid_roles <> 1 THEN
       RAISE EXCEPTION 'Missing or unexpected local service login membership';
     END IF;
   END LOOP;
+
+  IF has_table_privilege('unitrack_loans_local', 'public.profiles', 'SELECT')
+     OR has_table_privilege('unitrack_loans_local', 'public.equipment_items', 'SELECT')
+     OR has_table_privilege('unitrack_equipment_local', 'public.loans', 'SELECT')
+     OR has_table_privilege('unitrack_users_local', 'public.reservations', 'SELECT')
+     OR NOT has_table_privilege('unitrack_loans_local', 'public.loans', 'SELECT')
+     OR NOT has_column_privilege('unitrack_loans_local', 'public.loans', 'student_confirmed_at', 'INSERT')
+  THEN
+    RAISE EXCEPTION 'Local service privilege checks failed';
+  END IF;
 END
 $$;
 
-SELECT set_config('unitrack.synthetic_profiles', convert_from(decode(:'mapping','base64'),'UTF8'), true);
+SELECT set_config('unitrack.synthetic_profiles', convert_from(decode(:'mapping','base64'),'UTF8'), true) AS profile_setting \gset
 \if :repair
 DO $$
 DECLARE
@@ -106,3 +142,4 @@ BEGIN
   END IF;
 END
 $$;
+\endif

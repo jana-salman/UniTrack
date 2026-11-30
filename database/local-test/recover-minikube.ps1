@@ -38,6 +38,56 @@ function Read-SyntheticProfiles {
   ConvertTo-Json -InputObject @($rows) -Compress
 }
 
+function New-PostgresVerifier([Security.SecureString]$Password) {
+  $plaintext = [Net.NetworkCredential]::new('', $Password).Password
+  if ($plaintext -cnotmatch '\A[\x20-\x7E]+\z') {
+    throw 'Use the existing nonempty ASCII local database password.'
+  }
+  $bytes = [Text.Encoding]::UTF8.GetBytes($plaintext)
+  $plaintext = $null
+  $salt = New-Object byte[] 16
+  $random = [Security.Cryptography.RandomNumberGenerator]::Create()
+  try { $random.GetBytes($salt) } finally { $random.Dispose() }
+  $sha256 = [Security.Cryptography.HashAlgorithmName]::SHA256
+  $derive = $null
+  try {
+    $derive = [Security.Cryptography.Rfc2898DeriveBytes]::new($bytes, $salt, 4096, $sha256)
+    $key = $derive.GetBytes(32)
+    $hmac = [Security.Cryptography.HMACSHA256]::new($key)
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {
+      $stored = $hash.ComputeHash($hmac.ComputeHash([Text.Encoding]::ASCII.GetBytes('Client Key')))
+      $server = $hmac.ComputeHash([Text.Encoding]::ASCII.GetBytes('Server Key'))
+      'SCRAM-SHA-256$4096:{0}${1}:{2}' -f [Convert]::ToBase64String($salt),
+        [Convert]::ToBase64String($stored), [Convert]::ToBase64String($server)
+    } finally {
+      $hmac.Dispose()
+      $hash.Dispose()
+      [Array]::Clear($key, 0, $key.Length)
+    }
+  } finally {
+    [Array]::Clear($bytes, 0, $bytes.Length)
+    if ($derive) { $derive.Dispose() }
+  }
+}
+
+function Invoke-RecoverySql([switch]$Inspect, [hashtable]$Verifiers) {
+  $profileData = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($mapping))
+  $verifierJson = ConvertTo-Json -InputObject $Verifiers -Compress
+  $verifierData = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($verifierJson))
+  $repairMode = if ($Repair) { 'true' } else { 'false' }
+  $inspectMode = if ($Inspect) { 'true' } else { 'false' }
+  $inputSql = @(
+    "\set mapping $profileData"
+    "\set verifiers $verifierData"
+    "\set repair $repairMode"
+    "\set inspect $inspectMode"
+    (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'recover-minikube.sql') -Raw)
+  ) -join [Environment]::NewLine
+  Invoke-Checked docker ($docker + @('exec','-i',$container,'psql','-X','-q','-A','-t','--single-transaction',
+    '-v','ON_ERROR_STOP=1','-U','unitrack_local_test','-d','unitrack_test','-f','-')) 'Verify or repair disposable database. Check migrations, bootstrap TCP restriction, role membership and profile consistency' $inputSql
+}
+
 foreach ($tool in @('docker','curl','kubectl','minikube')) {
   if (-not (Get-Command $tool -CommandType Application -ErrorAction SilentlyContinue)) {
     throw "Required tool missing: $tool."
@@ -74,13 +124,24 @@ $authStatus = Invoke-Checked $curlPath @('--disable','--silent','--max-time','5'
   'NUL','--write-out','%{http_code}',"http://127.0.0.1:$LocalAuthPort/auth/v1/health") 'Check local Auth gateway'
 if ($authStatus -notin @('200','401','403')) { throw 'The local Auth gateway did not return an expected health response.' }
 
-# Send data to psql on stdin, with neither credentials nor diagnostic rows printed.
-$encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($mapping))
-$mode = if ($Repair) { 'true' } else { 'false' }
-$inputSql = "\set mapping $encoded" + [Environment]::NewLine + "\set repair $mode" + [Environment]::NewLine +
-  (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'recover-minikube.sql') -Raw)
-$null = Invoke-Checked docker ($docker + @('exec','-i',$container,'psql','-X','--single-transaction','-v','ON_ERROR_STOP=1',
-  '-U','unitrack_local_test','-d','unitrack_test','-f','-')) 'Verify or repair disposable fixtures and restricted logins. Check harness migrations, bootstrap TCP restriction, role membership, and mapping consistency' $inputSql
+$missing = @(Invoke-RecoverySql -Inspect -Verifiers @{})
+if ($missing | Where-Object { $_ -cnotin @('unitrack_users_local','unitrack_equipment_local','unitrack_loans_local') }) {
+  throw 'Unexpected login inventory from the disposable database.'
+}
+if ($missing -and -not $Repair) {
+  throw "Missing disposable service logins: $($missing -join ', '). Rerun with -Repair and their approved local passwords."
+}
+$verifiers = @{}
+try {
+  foreach ($login in $missing) {
+    $password = Read-Host "Enter the approved local password already configured for $login" -AsSecureString
+    try { $verifiers[$login] = New-PostgresVerifier $password }
+    finally { $password.Dispose() }
+  }
+  $null = Invoke-RecoverySql -Verifiers $verifiers
+} finally {
+  $verifiers.Clear()
+}
 
 if ($Repair) { Write-Host 'Disposable database recovery completed. Existing Kubernetes Secrets were preserved.' }
 else { Write-Host 'Disposable database verified. Use -Repair to restore missing fixtures or logins.' }
