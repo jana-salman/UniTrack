@@ -1,9 +1,11 @@
 import io
+import hashlib
 import json
 import runpy
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 
@@ -51,6 +53,28 @@ class ImageAuditTest(unittest.TestCase):
         key = b"-----BEGIN PRIVATE KEY-----\n" + b"A" * 48
         with self.assertRaisesRegex(AuditError, "Potential private key"):
             self.check_archive([tar_bytes([("payload", key)]), tar_bytes([(".wh.payload", b"")])])
+
+    def test_only_exact_public_fixture_skips_key_detection(self):
+        sample = b"-----BEGIN PRIVATE KEY-----\n" + b"A" * 48
+        path = audit["PUBLIC_TEST_FILE"]
+        with patch.dict(audit_archive.__globals__, {
+            "PUBLIC_TEST_FILE_SIZE": len(sample),
+            "PUBLIC_TEST_FILE_SHA256": hashlib.sha256(sample).hexdigest(),
+        }):
+            self.assertEqual(self.check_archive([tar_bytes([(path, sample)])]), 1)
+            with self.assertRaisesRegex(AuditError, "Potential private key"):
+                self.check_archive([tar_bytes([(path, sample[:-1] + b"B")])])
+            with self.assertRaisesRegex(AuditError, "Potential private key"):
+                self.check_archive([tar_bytes([("app/other-file", sample)])])
+
+    def test_other_credential_checks_still_run_on_pinned_file(self):
+        sample = b"-----BEGIN PRIVATE KEY-----\n" + b"A" * 48 + b"\nghp_" + b"B" * 36
+        with patch.dict(audit_archive.__globals__, {
+            "PUBLIC_TEST_FILE_SIZE": len(sample),
+            "PUBLIC_TEST_FILE_SHA256": hashlib.sha256(sample).hexdigest(),
+        }):
+            with self.assertRaisesRegex(AuditError, "Potential GitHub credential"):
+                self.check_archive([tar_bytes([(audit["PUBLIC_TEST_FILE"], sample)])])
 
     def test_credential_path(self):
         with self.assertRaisesRegex(AuditError, "backup path"):

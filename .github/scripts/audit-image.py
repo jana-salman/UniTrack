@@ -27,10 +27,17 @@ SENSITIVE_NAMES = re.compile(
     r"|\.(?:key|p12|pfx|dump|backup|dpapi)$", re.IGNORECASE
 )
 SENSITIVE_ENV = re.compile(r"DATABASE_URL|PGPASSWORD|SECRET|TOKEN|PASSWORD|CREDENTIAL|PRIVATE_KEY|SUPABASE", re.IGNORECASE)
+# Debian libgnutls30 3.7.9-2+deb12u7 (amd64) embeds six published GnuTLS
+# crypto-selftests-pk.c vectors. Exempt only the known binary at its expected path.
+PUBLIC_TEST_FILE = "usr/lib/x86_64-linux-gnu/libgnutls.so.30.34.3"
+PUBLIC_TEST_FILE_SIZE = 2209528
+PUBLIC_TEST_FILE_SHA256 = "779b25d20249988bea2c1aa6bbeb218f5ae7ea8a9d30ce4f54ea37372965cc4b"
 
 
-def audit_bytes(data):
+def audit_bytes(data, *, public_test_vectors=False):
     for name, pattern in PATTERNS.items():
+        if name == "private key" and public_test_vectors:
+            continue
         if pattern.search(data):
             raise AuditError(f"Potential {name} detected")
 
@@ -61,17 +68,21 @@ def audit_layer(stream):
                 raise AuditError("Potential credential or backup path detected")
             audit_bytes(json.dumps([paths, member.pax_headers]).encode())
             if member.isfile():
-                previous = b""
                 with layer.extractfile(member) as file:
-                    while chunk := file.read(1024 * 1024):
-                        data = previous + chunk
-                        try:
+                    try:
+                        if member.name.removeprefix("./") == PUBLIC_TEST_FILE and member.size == PUBLIC_TEST_FILE_SIZE:
+                            data = file.read()
+                            audit_bytes(data, public_test_vectors=hashlib.sha256(data).hexdigest() == PUBLIC_TEST_FILE_SHA256)
+                            continue
+                        previous = b""
+                        while chunk := file.read(1024 * 1024):
+                            data = previous + chunk
                             audit_bytes(data)
-                        except AuditError as error:
-                            identity = hashlib.sha256(member.name.encode()).hexdigest()[:16]
-                            area = "application" if member.name.lstrip("./").startswith("app/") else "base"
-                            raise AuditError(f"{error} in {area} file (path fingerprint {identity})") from None
-                        previous = data[-512:]
+                            previous = data[-512:]
+                    except AuditError as error:
+                        identity = hashlib.sha256(member.name.encode()).hexdigest()[:16]
+                        area = "application" if member.name.lstrip("./").startswith("app/") else "base"
+                        raise AuditError(f"{error} in {area} file (path fingerprint {identity})") from None
 
 
 def audit_archive(path, reference, revision, target):
