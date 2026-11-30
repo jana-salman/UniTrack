@@ -8,6 +8,8 @@ PRs and pushes to main run workspace tests, lint, type checks, and all four appl
 
 Each publisher builds the selected Dockerfile target, checks its detached source commit and OCI labels, and runs the existing offline runtime smoke check. Before registry login it saves the exact build and scans its image configuration and every filesystem layer, including files that later layers remove. An unreadable archive or a potential credential blocks publishing. This detection covers common credential formats and paths. Review anything sensitive or confidential in the context and build output separately.
 
+The scanner recognizes the pinned Debian GnuTLS binary at its exact path, size, and hash. Its embedded private-key blocks match the published GnuTLS self-test vectors. The scanner also recognizes the exact bundled npm config path when the entry is an empty regular file. A changed base can require a new security review.
+
 Keep publication disabled until the existing images have been reviewed and any findings resolved. After approval, set UNITRACK_GHCR_APPROVED_SHA under **Settings ? Secrets and variables ? Actions ? Variables** and manually dispatch **Actions ? UniTrack CI** on main. Confirm the queued SHA. Publish jobs alone receive packages: write and use the repository GITHUB_TOKEN. Verify continuing write access for the repository in the settings for the four existing packages. Remove the approval variable when the run finishes.
 
 | Image | Tag pattern |
