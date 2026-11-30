@@ -1,6 +1,7 @@
 """Fail-closed, read-only check of the config and every layer in a Docker save."""
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -64,7 +65,12 @@ def audit_layer(stream):
                 with layer.extractfile(member) as file:
                     while chunk := file.read(1024 * 1024):
                         data = previous + chunk
-                        audit_bytes(data)
+                        try:
+                            audit_bytes(data)
+                        except AuditError as error:
+                            identity = hashlib.sha256(member.name.encode()).hexdigest()[:16]
+                            area = "application" if member.name.lstrip("./").startswith("app/") else "base"
+                            raise AuditError(f"{error} in {area} file (path fingerprint {identity})") from None
                         previous = data[-512:]
 
 
@@ -76,12 +82,18 @@ def audit_archive(path, reference, revision, target):
             raise AuditError("Docker archive does not identify the exact image to publish")
         record = records[0]
         with archive.extractfile(record["Config"]) as file:
-            audit_config(file.read(), revision, target)
+            try:
+                audit_config(file.read(), revision, target)
+            except AuditError as error:
+                raise AuditError(f"Image config: {error}") from None
         if not record["Layers"]:
             raise AuditError("Docker archive contains no layers")
-        for name in record["Layers"]:
+        for index, name in enumerate(record["Layers"], start=1):
             with archive.extractfile(name) as file:
-                audit_layer(file)
+                try:
+                    audit_layer(file)
+                except AuditError as error:
+                    raise AuditError(f"Layer {index}: {error}") from None
         return len(record["Layers"])
 
 

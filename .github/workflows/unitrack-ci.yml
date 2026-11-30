@@ -79,6 +79,7 @@ jobs:
         run: |
           archive=$(mktemp "$RUNNER_TEMP/unitrack-audit.XXXXXXXX")
           trap 'rm -f -- "$archive"' EXIT
+          findings=0
           for target in web users equipment loans; do
             image="ghcr.io/jana-salman/unitrack-$target:audit-$GITHUB_SHA"
             args=()
@@ -92,8 +93,9 @@ jobs:
               --label "org.opencontainers.image.title=UniTrack $target" "${args[@]}" .
             docker run --rm --network none -i --entrypoint node "$image" - "$target" < .github/scripts/verify-runtime-image.cjs
             docker image save --output "$archive" "$image"
-            python3 .github/scripts/audit-image.py "$archive" "$image" "$GITHUB_SHA" "$target"
+            python3 .github/scripts/audit-image.py "$archive" "$image" "$GITHUB_SHA" "$target" || findings=1
           done
+          exit "$findings"
 
   publish:
     name: Publish ${{ matrix.target }} audited public image
