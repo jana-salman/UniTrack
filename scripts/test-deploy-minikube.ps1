@@ -447,6 +447,19 @@ try {
                 $_.Exception.Message -notmatch 'synthetic_canary|postgresql://') 'Invalid Loans route or unsafe output.'
         }
     }
+    Run-Test 'hosted Loans requires the verified runtime login' {
+        & $module {
+            $runtime = 'postgresql://unitrack_loans_runtime.abcdefghijklmnopqrst:synthetic@aws-0-test.pooler.supabase.com:5432/postgres?sslmode=verify-full'
+            Assert-HostedDatabaseUrl loans $runtime abcdefghijklmnopqrst aws-0-test.pooler.supabase.com
+            $rejected = $false
+            try {
+                Assert-HostedDatabaseUrl loans ($runtime.Replace('loans_runtime', 'loans_dev')) abcdefghijklmnopqrst aws-0-test.pooler.supabase.com
+            } catch {
+                $rejected = $_.Exception.Message -ceq 'Invalid restricted hosted database identity for loans.'
+            }
+            if (-not $rejected) { throw 'A dev Loans login would invalidate runtime session verification.' }
+        }
+    }
     Run-Test 'hosted database rejects admin, cross-service, local, incorrect-project and weakened TLS URLs' {
         & $module {
             $base = 'postgresql://unitrack_users_runtime.abcdefghijklmnopqrst:synthetic@aws-0-test.pooler.supabase.com:6543/postgres?sslmode=verify-full'

@@ -25,7 +25,9 @@ function Assert-HostedDatabaseUrl($Name, $Connection, $ProjectRef, $PoolerHost) 
     }
     $user, $password = $uri.UserInfo -split ':', 2
     $identity = [Uri]::UnescapeDataString($user)
-    if (-not $password -or $identity -cnotmatch ("^unitrack_${Name}_(?:runtime|dev)\." + [regex]::Escape($ProjectRef) + '$')) {
+    # The Loans session evidence must cover the runtime login actually deployed.
+    $allowedRole = if ($Name -eq 'loans') { 'runtime' } else { '(?:runtime|dev)' }
+    if (-not $password -or $identity -cnotmatch ("^unitrack_${Name}_${allowedRole}\." + [regex]::Escape($ProjectRef) + '$')) {
         throw "Invalid restricted hosted database identity for $Name."
     }
 }
