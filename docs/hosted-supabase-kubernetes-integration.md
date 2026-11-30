@@ -117,15 +117,15 @@ $hosted = @{
 ./scripts/deploy-minikube.ps1 @hosted -HostedBootstrap
 ```
 
-After approval for image preparation, run `./scripts/deploy-minikube.ps1 @hosted -HostedBootstrap -Apply` and type `PREPARE minikube/unitrack-hosted`. This loads approved backend images and the matching hosted Web build into Minikube and saves Secret-free manifests. It requires an empty hosted namespace of Deployments. Verify `deployment.json` shows `prepared`, and then obtain separate approval for first workload creation. The following applies the independently reviewed dependencies and starts each service in order, stopping on the first failed rollout. The backend readiness checks use their scoped connections to execute a read-only query.
+After approval for image preparation, run `./scripts/deploy-minikube.ps1 @hosted -HostedBootstrap -Apply` and type `PREPARE minikube/unitrack-hosted`. This loads approved backend images and the matching hosted Web build into Minikube and saves Secret-free manifests. It requires an empty hosted namespace of Deployments. Verify `deployment.json` shows `prepared`, and then obtain separate approval for first workload creation. The following creates the independently reviewed dependencies and starts each service in order. Create refuses to replace an existing object and the loop stops on the first failed rollout. If the first installation is interrupted, inspect the hosted namespace before resuming. The backend readiness checks use their scoped connections to execute a read-only query.
 
 ```powershell
 $release = '<prepared-report-directory>'
 $kube = @('--context=minikube','--namespace=unitrack-hosted')
-kubectl @kube apply --validate=strict -f (Join-Path $release 'dependencies.yaml')
+kubectl @kube create --validate=strict -f (Join-Path $release 'dependencies.yaml')
 if ($LASTEXITCODE) { throw 'Dependencies failed.' }
 foreach ($service in 'users','equipment','loans','web') {
-    kubectl @kube apply --validate=strict -f (Join-Path $release "$service.yaml")
+    kubectl @kube create --validate=strict -f (Join-Path $release "$service.yaml")
     if ($LASTEXITCODE) { throw "Apply failed for $service." }
     kubectl @kube rollout status "deployment/$service" --timeout=120s
     if ($LASTEXITCODE) { throw "Rollout failed for $service." }
