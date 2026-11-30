@@ -2,6 +2,7 @@ $script:services = [ordered]@{ users = 3001; equipment = 3002; loans = 3003; web
 $script:repository = 'jana-salman/UniTrack'
 $script:root = Split-Path -Parent $PSScriptRoot
 $script:utf8 = New-Object System.Text.UTF8Encoding($false)
+. (Join-Path $PSScriptRoot 'HostedSupabaseDeployment.ps1')
 
 function Write-Text($Path, $Content) {
     [IO.File]::WriteAllText($Path, $Content, $script:utf8)
@@ -43,7 +44,7 @@ function Invoke-Tool {
 }
 
 function Invoke-Kube([string[]]$Arguments, $Action, [int]$Seconds = 30) {
-    Invoke-Tool kubectl (@('--context=minikube', '--namespace=unitrack', "--request-timeout=$($Seconds)s") + $Arguments) $Action ($Seconds + 5)
+    Invoke-Tool kubectl (@('--context=minikube', "--namespace=$Namespace", "--request-timeout=$($Seconds)s") + $Arguments) $Action ($Seconds + 5)
 }
 
 function Invoke-Node($Command, $Action, [int]$Seconds = 30) {
@@ -147,9 +148,9 @@ function Assert-Target {
     if ((Invoke-Tool kubectl @('config', 'current-context') 'Read current Kubernetes context') -cne 'minikube') {
         throw 'Select the minikube Kubernetes context before running this script.'
     }
-    $ns = Invoke-Kube @('get', 'namespace', 'unitrack', '-o', 'json') 'Read unitrack namespace' | ConvertFrom-Json
-    if ($ns.metadata.name -cne 'unitrack' -or $ns.status.phase -cne 'Active') {
-        throw 'Expected an active unitrack namespace.'
+    $ns = Invoke-Kube @('get', 'namespace', $Namespace, '-o', 'json') 'Read target namespace' | ConvertFrom-Json
+    if ($ns.metadata.name -cne $Namespace -or $ns.status.phase -cne 'Active') {
+        throw "Expected an active $Namespace namespace."
     }
     $nodes = Invoke-Kube @('get', 'nodes', '-o', 'json') 'Read Minikube node' | ConvertFrom-Json
     $node = @($nodes.items)[0]
@@ -172,6 +173,11 @@ function Assert-AuthConfiguration {
         $url.AbsolutePath -ne '/' -or $url.IsLoopback -or $url.Host -match '\.invalid$') {
         throw 'Set NEXT_PUBLIC_SUPABASE_URL to the isolated Auth origin reachable from Minikube.'
     }
+    if ($Environment -eq 'Hosted') {
+        Assert-HostedAuthOrigin $url.AbsoluteUri $HostedProjectRef $HostedPoolerHost
+    } elseif ($url.Host -match '\.(supabase\.co|supabase\.in|supabase\.com)$') {
+        throw 'The Local deployment requires the isolated local Auth origin.'
+    }
     $key = $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY
     if ($key -cmatch '^sb_publishable_[A-Za-z0-9_-]+$') { return }
     try {
@@ -179,7 +185,7 @@ function Assert-AuthConfiguration {
         $payload = ($key.Split('.')[1]).Replace('-', '+').Replace('_', '/')
         $payload = $payload.PadRight([int]([Math]::Ceiling($payload.Length / 4) * 4), '=')
         $claims = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($payload)) | ConvertFrom-Json
-        if ($claims.role -cne 'anon') { throw 'Invalid role' }
+        if ($claims.role -cne 'anon' -or ($Environment -eq 'Hosted' -and $claims.ref -cne $HostedProjectRef)) { throw 'Invalid role' }
     } catch { throw 'Set NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY to a publishable key or legacy anon key.' }
 }
 
@@ -324,9 +330,9 @@ function Set-DeploymentImage($Name, $Deployment, $Image, [switch]$DryRun) {
 }
 
 function New-ReleaseOverlay($Directory, $Images) {
-    $files = Invoke-Tool git @('ls-files', 'k8s/base/', 'k8s/overlays/minikube/') 'List tracked Kubernetes sources'
+    $files = Invoke-Tool git @('ls-files', 'k8s/base/', 'k8s/overlays/minikube/', 'k8s/overlays/hosted-supabase/') 'List tracked Kubernetes sources'
     foreach ($file in $files -split '\r?\n') {
-        if ($file -cnotmatch '^k8s/(?:base|overlays/minikube)/[A-Za-z0-9_-]+\.(?:yaml|md)$') {
+        if ($file -cnotmatch '^k8s/(?:base|overlays/(?:minikube|hosted-supabase))/[A-Za-z0-9_-]+\.(?:yaml|md)$') {
             throw 'Unexpected tracked Kubernetes source path.'
         }
         $destination = Join-Path $Directory $file
@@ -345,18 +351,37 @@ function New-ReleaseOverlay($Directory, $Images) {
         $lines += @("  - name: unitrack-$name", "    newName: $package", "    digest: $digest")
     }
     Write-Text $file ($block.Replace($original, (($lines -join $newline) + $newline + $newline)))
+    if ($Environment -eq 'Hosted') {
+        $overlay = Join-Path $Directory 'k8s/overlays/hosted-supabase'
+        $file = Join-Path $overlay 'kustomization.yaml'
+        $original = Get-Content -LiteralPath $file -Raw
+        $confirmed = $original.Replace('LOANS_DATABASE_SESSION_AFFINITY=unverified', 'LOANS_DATABASE_SESSION_AFFINITY=confirmed')
+        $replicas = [regex]'(?m)(^        path: /spec/replicas\r?\n        value: )0(?=\r?$)'
+        if ($confirmed -ceq $original -or $replicas.Matches($confirmed).Count -ne 1) {
+            throw 'The hosted overlay is missing its inactive template settings.'
+        }
+        Write-Text $file ($replicas.Replace($confirmed, '${1}1'))
+    }
     $rendered = Invoke-Tool kubectl @('kustomize', $overlay) 'Render release Kustomize overlay'
     foreach ($name in $script:services.Keys) {
         $deployment = @($rendered -split '(?m)^---\s*\r?\n' | Where-Object {
             $_ -match '(?m)^kind: Deployment\r?$' -and $_ -match "(?m)^  name: $name\r?$"
         })
         $escapedImage = [regex]::Escape($Images[$name])
-        if ($deployment.Count -ne 1 -or $deployment[0] -notmatch '(?m)^  namespace: unitrack\r?$' -or
+        if ($deployment.Count -ne 1 -or $deployment[0] -notmatch "(?m)^  namespace: $Namespace\r?$" -or
             $deployment[0] -notmatch "(?m)^ +image: $escapedImage\r?$" -or
+            ($Environment -eq 'Hosted' -and $deployment[0] -notmatch '(?m)^  replicas: 1\r?$') -or
             $deployment[0] -notmatch '(?m)^ +imagePullPolicy: Never\r?$') {
             throw "Rendered Deployment for $name does not match the release."
         }
         Write-Text (Join-Path $Directory "$name.yaml") ($deployment[0] + $newline)
+    }
+    if ($HostedBootstrap) {
+        $dependencies = @($rendered -split '(?m)^---\s*\r?\n' | Where-Object {
+            $_ -match '(?m)^kind: (?:ConfigMap|Service)\r?$'
+        })
+        if ($dependencies.Count -ne 6) { throw 'Expected two ConfigMaps and four Services in the hosted overlay.' }
+        Write-Text (Join-Path $Directory 'dependencies.yaml') (($dependencies -join "---`n") + $newline)
     }
     Write-Text (Join-Path $Directory 'rendered.yaml') ($rendered + $newline)
 }
@@ -482,13 +507,19 @@ function Assert-AuthReachable {
     } | Select-Object -First 1
     if (-not $pod) { throw 'No Ready Web Pod is available to check Auth reachability.' }
     $probe = "fetch(new URL('/auth/v1/health',process.argv[1]),{redirect:'error',signal:AbortSignal.timeout(5000)}).then(r=>process.exit([200,401,403].includes(r.status)?0:1)).catch(()=>process.exit(1))"
-    Invoke-Kube @('exec', "pod/$($pod.metadata.name)", '-c', 'app', '--', 'node', '-e', $probe, $env:NEXT_PUBLIC_SUPABASE_URL) 'Check Web Pod route to isolated Auth' | Out-Null
+    $action = if ($Environment -eq 'Hosted') { 'Check Web Pod route to hosted Auth' } else { 'Check Web Pod route to isolated Auth' }
+    Invoke-Kube @('exec', "pod/$($pod.metadata.name)", '-c', 'app', '--', 'node', '-e', $probe, $env:NEXT_PUBLIC_SUPABASE_URL) $action | Out-Null
 }
 
 function Invoke-UniTrackDeployment {
     [CmdletBinding()]
     param(
         [switch]$Apply,
+        [ValidateSet('Local', 'Hosted')][string]$Environment = 'Local',
+        [string]$HostedProjectRef,
+        [string]$HostedPoolerHost,
+        [switch]$ConfirmHostedPrerequisites,
+        [switch]$HostedBootstrap,
         [string]$ReleasePath = (Join-Path $PSScriptRoot 'releases/step4c1.json'),
         [string]$Namespace = 'unitrack',
         [string]$DockerContext = 'desktop-linux',
@@ -497,23 +528,40 @@ function Invoke-UniTrackDeployment {
     )
     $ErrorActionPreference = 'Stop'
     trap { throw (Get-SafeFailure $_) }
-    if ($Namespace -cne 'unitrack') { throw 'Only the unitrack namespace is supported.' }
-    $missing = @('git', 'kubectl', 'minikube', 'docker', 'tar', 'curl') | Where-Object {
+    $expectedNamespace = if ($Environment -eq 'Hosted') { 'unitrack-hosted' } else { 'unitrack' }
+    if (-not $PSBoundParameters.ContainsKey('Namespace')) { $Namespace = $expectedNamespace }
+    if ($Namespace -cne $expectedNamespace) { throw "Only the $expectedNamespace namespace is supported." }
+    if ($Environment -eq 'Hosted') {
+        if (-not $PSBoundParameters.ContainsKey('ReleasePath') -or -not $ConfirmHostedPrerequisites) {
+            throw 'Hosted mode requires an explicit audited release and confirmation of hosted prerequisites.'
+        }
+    } elseif ($HostedProjectRef -or $HostedPoolerHost -or $ConfirmHostedPrerequisites -or $HostedBootstrap) {
+        throw 'Hosted parameters require explicit Hosted environment selection.'
+    }
+    $tools = @('git', 'kubectl', 'minikube', 'docker', 'tar', 'curl')
+    if ($Environment -eq 'Hosted') { $tools += 'node' }
+    $missing = $tools | Where-Object {
         -not (Get-Command $_ -CommandType Application -ErrorAction SilentlyContinue)
     }
     if ($missing) { throw "Missing required tools: $($missing -join ', ')." }
     $release = Read-Release $ReleasePath
-    Write-Host "Context minikube | namespace unitrack | mode $(if ($Apply) { 'Apply' } else { 'Dry run' })"
+    if ($Environment -eq 'Hosted' -and $release.LegacyPublic) { throw 'Hosted mode requires an audited public release.' }
+    $authProfile = if ($Environment -eq 'Hosted') { 'hosted-auth' } else { 'local-auth' }
+    Write-Host "Context minikube | namespace $Namespace | environment $Environment | mode $(if ($Apply) { 'Apply' } else { 'Dry run' })"
     Write-Host "Approved source $($release.revision) | CI run $($release.runId) attempt $($release.attempt)"
     $id = [guid]::NewGuid().ToString('N')
     $images = [ordered]@{
         users = $release.images.users
         equipment = $release.images.equipment
         loans = $release.images.loans
-        web = "unitrack-web:local-auth-$($release.revision.Substring(0, 12))-$id"
+        web = "unitrack-web:$authProfile-$($release.revision.Substring(0, 12))-$id"
     }
     foreach ($name in $script:services.Keys) { Write-Host "$name -> $($images[$name])" }
-    Write-Host 'Plan: validate release and rollback images, preload backend digests, build local Web, then patch and verify Users, Equipment, Loans, and Web.'
+    if ($HostedBootstrap) {
+        Write-Host 'Plan: validate and preload approved images, then retain manifests for a separately authorized first deployment.'
+    } else {
+        Write-Host 'Plan: validate release and rollback images, preload backend digests, build Web, then patch and verify Users, Equipment, Loans, and Web.'
+    }
     $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
     $scratch = Join-Path $tempRoot "unitrack-deploy-$id"
     $mutex = $null
@@ -529,8 +577,16 @@ function Invoke-UniTrackDeployment {
         $scratchCreated = $true
         $checks = @(
             { New-ReleaseOverlay $scratch $images }
-            { Assert-Target }
-            { Assert-AuthConfiguration }
+
+            {
+                Assert-Target
+                Assert-AuthConfiguration
+                if ($Environment -eq 'Hosted') {
+                    Assert-HostedSecrets
+                    $authProbe = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'check-hosted-auth.cjs') -Raw
+                    Invoke-Tool node @('-e', $authProbe, $env:NEXT_PUBLIC_SUPABASE_URL) 'Verify hosted Auth public key and TLS' 15 $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY | Out-Null
+                }
+            }
             { Invoke-Tool git @('merge-base', '--is-ancestor', $release.revision, 'refs/remotes/origin/main') 'Verify approved revision is present on origin/main' | Out-Null }
             { Assert-CiRelease $release }
             {
@@ -545,10 +601,17 @@ function Invoke-UniTrackDeployment {
             try { & $check } catch { Get-SafeFailure $_ }
         }
         if ($preflightErrors) { throw ('Preflight failed:' + [Environment]::NewLine + ($preflightErrors -join [Environment]::NewLine)) }
+        if ($HostedBootstrap) {
+            if (Invoke-Kube @('get', 'deployments', '-o', 'name') 'Check hosted namespace is empty of Deployments') {
+                throw 'Hosted bootstrap requires a namespace without Deployments.'
+            }
+            Invoke-Kube @('apply', '--dry-run=server', '--validate=strict', '-f', (Join-Path $scratch 'rendered.yaml')) 'Validate hosted bootstrap manifest' | Out-Null
+        }
         $snapshots = @{}
         $previous = [ordered]@{}
         $previousWarnings = [ordered]@{}
         foreach ($name in $script:services.Keys) {
+            if ($HostedBootstrap) { break }
             $deployment = Get-Deployment $name
             $oldImage = (Get-App $deployment).image
             $runtime = Get-RuntimeImage $oldImage
@@ -566,19 +629,25 @@ function Invoke-UniTrackDeployment {
             }
             Set-DeploymentImage $name $fresh $images[$name] -DryRun
         }
-        Assert-AuthReachable
+        if (-not $HostedBootstrap) { Assert-AuthReachable }
         if (-not $Apply) {
-            Write-Host 'Dry run passed. Kustomize rendered, server dry runs passed and previous images are available.'
+            Write-Host 'Dry run passed. Release and server dry-run checks passed.'
             return
         }
-        if ((Read-Host 'Type DEPLOY minikube/unitrack to authorize this release') -cne 'DEPLOY minikube/unitrack') {
+        $authorization = if ($HostedBootstrap) { "PREPARE minikube/$Namespace" } else { "DEPLOY minikube/$Namespace" }
+        if ((Read-Host "Type $authorization to authorize this operation") -cne $authorization) {
             throw 'Deployment authorization was not given.'
         }
         $reportPath = Join-Path ([IO.Path]::GetFullPath($ReportRoot)) $id
         New-Item -ItemType Directory -Force $reportPath | Out-Null
         Copy-Item -LiteralPath "$scratch/k8s", "$scratch/rendered.yaml" -Destination $reportPath -Recurse
+        if ($HostedBootstrap) {
+            foreach ($manifest in @('dependencies', 'users', 'equipment', 'loans', 'web')) {
+                Copy-Item -LiteralPath (Join-Path $scratch "$manifest.yaml") -Destination $reportPath
+            }
+        }
         $report = [ordered]@{
-            context = 'minikube'; namespace = 'unitrack'; startedAtUtc = [DateTime]::UtcNow.ToString('o')
+            context = 'minikube'; namespace = $Namespace; environment = $Environment; startedAtUtc = [DateTime]::UtcNow.ToString('o')
             revision = $release.revision; runId = $release.runId; attempt = $release.attempt
             images = $images; previous = $previous; rollout = [ordered]@{}; rollback = [ordered]@{}
             warnings = @{ previous = $previousWarnings; rollout = [ordered]@{}; rollback = [ordered]@{} }
@@ -597,6 +666,11 @@ function Invoke-UniTrackDeployment {
             }
             $stage = 'Web build and preload'
             $loaded.web = Build-Web $release.revision $images.web
+            if ($HostedBootstrap) {
+                $report.status = 'prepared'
+                Write-Host 'Images prepared. Use the retained manifests only after provisioning is authorized.'
+                return
+            }
             $stage = 'target and rollback image recheck'
             Assert-Target
             foreach ($name in $script:services.Keys) {

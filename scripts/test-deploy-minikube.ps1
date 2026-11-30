@@ -161,9 +161,13 @@ $failed = 0
             }
             return ''
         }
+        if ($Tool -eq 'node' -and $Action -eq 'Verify hosted Auth public key and TLS') {
+            if ($InputText -cne 'sb_publishable_fixture_canary') { throw 'Missing hosted Auth probe input.' }
+            return ''
+        }
         if ($Tool -ne 'kubectl') { throw "Unexpected fixture command: $Tool." }
         if ($Arguments[0] -eq 'config') { return $script:state.context }
-        if ($Arguments[0] -cne '--context=minikube' -or $Arguments[1] -cne '--namespace=unitrack') {
+        if ($Arguments[0] -cne '--context=minikube' -or $Arguments[1] -cne "--namespace=$($script:state.expectedNamespace)") {
             throw 'Fixture observed unscoped Kubernetes command.'
         }
         $command = $Arguments[3]
@@ -178,6 +182,21 @@ $failed = 0
                             conditions = @(@{ type = 'Ready'; status = 'True' })
                             nodeInfo = @{ operatingSystem = 'linux'; architecture = 'amd64'; containerRuntimeVersion = 'containerd://fixture'; machineID = ('a' * 32) }
                         } }) })
+                    }
+                    'deployments' { return $script:state.bootstrapDeployments }
+                    'secret/unitrack-internal-auth' {
+                        return (Json @{ data = @{ INTERNAL_JWT_SECRET = [Convert]::ToBase64String([byte[]]::new(32)) } })
+                    }
+                    'secret/unitrack-*-db' {
+                        $service = $resource.Split('-')[-2]
+                        if ($script:state.missingSecret -eq $service) { throw 'Secret unavailable.' }
+                        $port = if ($service -eq 'loans') { 5432 } else { 6543 }
+                        if ($script:state.mixedDatabase -eq $service) { $port = 6543 }
+                        $connection = "postgresql://unitrack_${service}_runtime.abcdefghijklmnopqrst:synthetic_canary@aws-0-test.pooler.supabase.com:${port}/postgres?sslmode=verify-full"
+                        return (Json @{ data = @{ DATABASE_URL = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($connection)) } })
+                    }
+                    'configmap/unitrack-hosted-db-ca' {
+                        return (Json @{ data = @{ 'root.crt' = "-----BEGIN CERTIFICATE-----`nfixture" } })
                     }
                     'deployment/*' { return (Json $script:state.deployments[$name]) }
                     'replicasets' {
@@ -246,6 +265,7 @@ $failed = 0
                 if ($Arguments -cnotcontains '--dry-run=server') { throw 'Unexpected live apply.' }
                 $file = $Arguments[7]
                 $name = [IO.Path]::GetFileNameWithoutExtension($file)
+                if ($name -eq 'rendered') { return '' }
                 $d = (Json $script:state.deployments[$name]) | ConvertFrom-Json
                 $imageLine = Get-Content -LiteralPath $file | Where-Object { $_ -match '^ +image: ' }
                 $d.spec.template.spec.containers[0].image = $imageLine.Trim().Substring(7)
@@ -254,6 +274,7 @@ $failed = 0
             }
             'patch' {
                 $patch = Get-Content -LiteralPath $Arguments[7] -Raw | ConvertFrom-Json
+                if ($name -eq 'rendered') { return '' }
                 $d = (Json $script:state.deployments[$name]) | ConvertFrom-Json
                 if ($patch.Count -ne 4 -or $patch[0].value -cne $d.metadata.uid -or
                     $patch[1].value -cne $d.metadata.resourceVersion -or
@@ -285,7 +306,7 @@ $failed = 0
     function script:Reset-Fixture {
         $script:approved = Read-Release (Join-Path $PSScriptRoot 'releases/step4c1.json')
         $script:state = @{
-            context = 'minikube'; namespace = 'unitrack'; deployments = @{}; answer = 'DEPLOY minikube/unitrack'
+            context = 'minikube'; namespace = 'unitrack'; expectedNamespace = 'unitrack'; deployments = @{}; answer = 'DEPLOY minikube/unitrack'
             calls = (New-Object 'Collections.Generic.List[string]'); writes = (New-Object 'Collections.Generic.List[string]')
             prompted = $false; probes = @{}
         }
@@ -340,7 +361,105 @@ function New-AuditedReleaseFixture {
     $path
 }
 
+function New-HostedParameters {
+    Configure {
+        $script:state.namespace = 'unitrack-hosted'; $script:state.expectedNamespace = 'unitrack-hosted'
+        $env:NEXT_PUBLIC_SUPABASE_URL = 'https://abcdefghijklmnopqrst.supabase.co'
+    }
+    @{
+        Environment = 'Hosted'; HostedProjectRef = 'abcdefghijklmnopqrst'
+        HostedPoolerHost = 'aws-0-test.pooler.supabase.com'
+        ReleasePath = (New-AuditedReleaseFixture); ConfirmHostedPrerequisites = $true
+    }
+}
+
 try {
+    Run-Test 'hosted bootstrap dry run scopes Kubernetes and performs no image or API writes' {
+        $params = New-HostedParameters
+        $output = Invoke-UniTrackDeployment @params -HostedBootstrap 6>&1 | Out-String
+        $state = Get-State
+        Assert-True ($output -match 'Dry run passed' -and $output -match 'hosted-auth-' -and
+            $state.writes.Count -eq 0 -and -not $state.prompted -and -not ($state.calls -match '^docker .* (pull|build) ')) 'Unsafe bootstrap dry run.'
+        Assert-True (-not ($state.calls -match '--namespace=unitrack ')) 'Hosted run targeted Local.'
+    }
+    Run-Test 'hosted bootstrap rejects a Local approval phrase and existing Deployments' {
+        $params = New-HostedParameters
+        Expect-Error { Invoke-UniTrackDeployment @params -HostedBootstrap -Apply } 'authorization was not given'
+        Assert-True (-not ((Get-State).calls -match '^docker .* (pull|build) ')) 'Unauthorized image preparation.'
+        Configure { $script:state.bootstrapDeployments = 'deployment.apps/web' }
+        Expect-Error { Invoke-UniTrackDeployment @params -HostedBootstrap } 'without Deployments'
+    }
+    Run-Test 'approved hosted bootstrap prepares matching Web and dependencies without patching Deployments' {
+        $params = New-HostedParameters
+        Configure { $script:state.answer = 'PREPARE minikube/unitrack-hosted' }
+        $root = Join-Path $testRoot 'hosted-bootstrap'
+        Invoke-UniTrackDeployment @params -HostedBootstrap -Apply -ReportRoot $root
+        $report = Get-Report $root
+        $state = Get-State
+        Assert-True ($report.status -ceq 'prepared' -and $report.namespace -ceq 'unitrack-hosted' -and
+            $state.web -match 'hosted-auth-' -and $state.writes.Count -eq 0) 'Bootstrap did not prepare without writes.'
+        $deps = Get-ChildItem $root -Recurse -Filter dependencies.yaml | Get-Content -Raw
+        Assert-True ($deps -match 'LOANS_DATABASE_SESSION_AFFINITY: confirmed' -and $deps -notmatch 'kind: Deployment|kind: Secret') 'Unexpected bootstrap dependencies.'
+    }
+    Run-Test 'hosted update uses the existing image rollback safeguards' {
+        $params = New-HostedParameters
+        Configure { $script:state.answer = 'DEPLOY minikube/unitrack-hosted'; $script:state.failRollout = 'users' }
+        $root = Join-Path $testRoot 'hosted-rollback'
+        Expect-Error { Invoke-UniTrackDeployment @params -Apply -ReportRoot $root } 'rolled-back'
+        Assert-True ((Get-Report $root).rollback.users.image -ceq 'unitrack-users:previous') 'Hosted rollback was not verified.'
+    }
+    Run-Test 'wrong hosted project and local-web/hosted-auth mixtures are rejected before Auth probe' {
+        $params = New-HostedParameters
+        $env:NEXT_PUBLIC_SUPABASE_URL = 'https://zyxwvutsrqponmlkjihg.supabase.co'
+        Expect-Error { Invoke-UniTrackDeployment @params } 'approved hosted project ref'
+        Assert-True (-not ((Get-State).calls -match '^node ')) 'A mismatched hosted Auth origin was contacted.'
+        Configure { Reset-Fixture }
+        $env:NEXT_PUBLIC_SUPABASE_URL = 'https://abcdefghijklmnopqrst.supabase.co'
+        Expect-Error { Invoke-UniTrackDeployment } 'requires the isolated local Auth'
+    }
+    Run-Test 'hosted prereqs and separate namespace are mandatory' {
+        $params = New-HostedParameters
+        $params.ConfirmHostedPrerequisites = $false
+        Expect-Error { Invoke-UniTrackDeployment @params } 'confirmation of hosted prerequisites'
+        $params.ConfirmHostedPrerequisites = $true
+        Expect-Error { Invoke-UniTrackDeployment @params -Namespace unitrack } 'Only the unitrack-hosted namespace'
+    }
+    Run-Test 'hosted requires all service Secrets and a public Auth key' {
+        $params = New-HostedParameters
+        Configure { $script:state.missingSecret = 'equipment' }
+        Expect-Error { Invoke-UniTrackDeployment @params -HostedBootstrap } 'Secret is missing or invalid for equipment'
+        Configure { $script:state.missingSecret = $null }
+        $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = 'sb_secret_synthetic_canary'
+        Expect-Error { Invoke-UniTrackDeployment @params -HostedBootstrap } 'publishable key or legacy anon key'
+        Assert-True (-not ((Get-State).calls -match '^node ')) 'Invalid configuration reached the Auth probe.'
+    }
+    Run-Test 'Loans transaction-pool URL is rejected and credentials stay out of errors' {
+        $params = New-HostedParameters
+        Configure { $script:state.mixedDatabase = 'loans' }
+        try { Invoke-UniTrackDeployment @params -HostedBootstrap; throw 'Unexpected success.' }
+        catch {
+            Assert-True ($_.Exception.Message -match 'Invalid hosted database route.*loans' -and
+                $_.Exception.Message -notmatch 'synthetic_canary|postgresql://') 'Invalid Loans route or unsafe output.'
+        }
+    }
+    Run-Test 'hosted database rejects admin, cross-service, local, incorrect-project and weakened TLS URLs' {
+        & $module {
+            $base = 'postgresql://unitrack_users_runtime.abcdefghijklmnopqrst:synthetic@aws-0-test.pooler.supabase.com:6543/postgres?sslmode=verify-full'
+            Assert-HostedDatabaseUrl users $base abcdefghijklmnopqrst aws-0-test.pooler.supabase.com
+            foreach ($variant in @(
+                $base.Replace('unitrack_users_runtime', 'postgres'),
+                $base.Replace('unitrack_users_runtime', 'unitrack_equipment_runtime'),
+                $base.Replace('abcdefghijklmnopqrst', 'zyxwvutsrqponmlkjihg'),
+                $base.Replace('aws-0-test.pooler.supabase.com', 'localhost'),
+                $base.Replace('verify-full', 'require')
+            )) {
+                $rejected = $false
+                try { Assert-HostedDatabaseUrl users $variant abcdefghijklmnopqrst aws-0-test.pooler.supabase.com }
+                catch { $rejected = $_.Exception.Message -match '^Invalid (restricted hosted database identity|hosted database route or TLS mode) for users\.$' }
+                if (-not $rejected) { throw 'Unsafe hosted URL was accepted or disclosed.' }
+            }
+        }
+    }
     Run-Test 'default dry run only renders, inspects, and simulates patches' {
         $output = Invoke-UniTrackDeployment 6>&1 | Out-String
         $state = Get-State

@@ -111,6 +111,23 @@ try {
   Write-Host 'Applying and verifying C3/C4 reservation status protection locally...'
   Invoke-PsqlFile '/workspace/database/migrations/S2-01_reservation_status_protection.sql' 'Reservation status protection migration'
   Invoke-PsqlFile '/workspace/database/local-test/verify_S2-01_status_protection.sql' 'Reservation status protection verification'
+  # Run the hosted catalog/data probes against this disposable migrated fixture.
+  $hostedSchema = docker compose --project-name $projectName --file $composeFile exec -T postgres `
+    psql -X --set ON_ERROR_STOP=1 --tuples-only --no-align --field-separator '|' `
+    --username unitrack_local_test --dbname unitrack_test `
+    --file /workspace/database/verification/hosted-schema-read-only.sql
+  Assert-LastExitCode 'Hosted catalog check on disposable schema'
+  $signatureRows = @($hostedSchema -match '^(002|003|004|005|006|007|C430PRJCT-4[01]|S2-02|S2-05|S2-01 status)\|')
+  if ($signatureRows.Count -eq 0 -or @($signatureRows -notmatch '\|t$').Count -or $hostedSchema -notcontains 't|t|t|t|t') {
+    throw 'Hosted catalog check did not recognize the migrated disposable schema and final Loans grants.'
+  }
+  $hostedData = docker compose --project-name $projectName --file $composeFile exec -T postgres `
+    psql -X --set ON_ERROR_STOP=1 --tuples-only --no-align --field-separator '|' `
+    --username unitrack_local_test --dbname unitrack_test `
+    --file /workspace/database/verification/hosted-data-preflight-read-only.sql
+  Assert-LastExitCode 'Hosted data check on disposable fixtures'
+  if ($hostedData -notcontains 'f|f|f|f') { throw 'Disposable fixtures unexpectedly tripped a hosted data conflict probe.' }
+  Write-Host 'PASS: hosted catalog and data probes on the disposable migrated test database.'
   Push-Location $repositoryRoot
   try {
     Write-Host 'Building shared workspace packages used by the integration tests...'

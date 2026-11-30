@@ -1,0 +1,63 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: unitrack-hosted
+
+resources:
+  - ../minikube
+
+configMapGenerator:
+  - name: unitrack-minikube-config
+    namespace: unitrack
+    behavior: merge
+    literals:
+      - LOANS_DATABASE_SESSION_AFFINITY=unverified
+
+patches:
+  - target:
+      kind: Deployment
+      name: web
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: web
+      spec:
+        template:
+          spec:
+            containers:
+              - name: app
+                env:
+                  - name: PUBLIC_WEB_ORIGIN
+                    value: http://localhost:4301
+
+  - target:
+      kind: Deployment
+      name: users|equipment|loans
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: hosted-db-trust
+      spec:
+        template:
+          spec:
+            volumes:
+              - name: hosted-db-ca
+                configMap:
+                  name: unitrack-hosted-db-ca
+            containers:
+              - name: app
+                env:
+                  - name: NODE_EXTRA_CA_CERTS
+                    value: /var/run/unitrack-hosted-db/root.crt
+                volumeMounts:
+                  - name: hosted-db-ca
+                    mountPath: /var/run/unitrack-hosted-db
+                    readOnly: true
+
+  - target:
+      kind: Deployment
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 0

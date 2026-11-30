@@ -1,6 +1,11 @@
 [CmdletBinding()]
 param(
     [switch]$Apply,
+    [ValidateSet('Local', 'Hosted')][string]$Environment,
+    [string]$HostedProjectRef,
+    [string]$HostedPoolerHost,
+    [switch]$ConfirmHostedPrerequisites,
+    [switch]$HostedBootstrap,
     [string]$ReleasePath,
     [string]$Namespace,
     [string]$DockerContext,
