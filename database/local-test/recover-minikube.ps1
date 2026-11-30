@@ -24,10 +24,10 @@ function Read-SyntheticProfiles {
   if ($entries -isnot [array] -or $entries.Count -ne 4) { throw 'Supply exactly one local synthetic identity for each role.' }
   $rows = foreach ($entry in $entries) {
     if ($entry.id -isnot [string] -or $entry.id -cnotmatch '^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$' -or
-        $entry.email -isnot [string] -or $entry.email -cnotmatch '^unitrack-test-[a-z0-9-]+@(mail\.aub\.edu|aub\.edu\.lb)$' -or
+        $entry.email -isnot [string] -or $entry.email -cnotmatch '\Aunitrack-(?:local-)?test-[a-z0-9-]+@(?:mail\.aub\.edu|aub\.edu\.lb)\z' -or
         $entry.role -cnotin @('student','lab_assistant','professor','lab_manager') -or
         ($entry.PSObject.Properties['labId'] -and $entry.labId -cne 7001)) {
-      throw 'Mapping entries require a local Auth UUID, a reserved unitrack-test email, a supported role, and disposable lab 7001.'
+      throw 'Mapping entries require a local Auth UUID, a reserved unitrack-test or unitrack-local-test email, a supported role, and disposable lab 7001.'
     }
     @{ id = $entry.id; email = $entry.email; role = $entry.role }
   }
@@ -72,22 +72,26 @@ function New-PostgresVerifier([Security.SecureString]$Password) {
   }
 }
 
-function Get-DisposableDatabasePassword([string]$DatabaseUrl, [string]$Login) {
+function Get-DisposableDatabaseCredential([string]$DatabaseUrl, [string]$Service) {
   $uri = $null
   if (-not [Uri]::TryCreate($DatabaseUrl, [UriKind]::Absolute, [ref]$uri) -or
       $uri.Scheme -cnotin @('postgres','postgresql') -or $uri.Host -cne 'host.minikube.internal' -or
       $uri.Port -ne 55433 -or $uri.AbsolutePath -cne '/unitrack_test' -or $uri.Fragment -or
       ($uri.Query -and $uri.Query -cnotmatch '\A\?sslmode=(disable|prefer|require|verify-ca|verify-full)\z')) {
-    throw "The DATABASE_URL for $Login must target the disposable Minikube PostgreSQL endpoint."
+    throw "The DATABASE_URL for $Service must target the disposable Minikube PostgreSQL endpoint."
   }
   $parts = $uri.UserInfo -split ':', 2
-  if ($parts.Count -ne 2 -or [Uri]::UnescapeDataString($parts[0]) -cne $Login -or -not $parts[1]) {
-    throw "The DATABASE_URL must contain the approved disposable login $Login and its password."
+  $login = [Uri]::UnescapeDataString($parts[0])
+  if ($parts.Count -ne 2 -or $login -cnotin @("unitrack_${Service}_local","unitrack_${Service}_minikube_runtime") -or -not $parts[1]) {
+    throw "The DATABASE_URL must contain an approved disposable login for $Service and its password."
   }
-  ConvertTo-SecureString ([Uri]::UnescapeDataString($parts[1])) -AsPlainText -Force
+  [pscustomobject]@{
+    Login = $login
+    Password = ConvertTo-SecureString ([Uri]::UnescapeDataString($parts[1])) -AsPlainText -Force
+  }
 }
 
-function Get-LocalServiceVerifier([string]$Service, [string]$Login) {
+function Get-LocalServiceRepair([string]$Service, [string[]]$ExistingLogins) {
   $expectedSecret = "unitrack-$Service-db"
   $deployment = Invoke-Checked kubectl ($kube + @('get',"deployment/$Service",'-o','json')) "Read $Service database Secret reference" |
     ConvertFrom-Json
@@ -99,17 +103,20 @@ function Get-LocalServiceVerifier([string]$Service, [string]$Login) {
       $envEntry[0].valueFrom.secretKeyRef.key -cne 'DATABASE_URL') {
     throw "The $Service deployment must reference DATABASE_URL in its expected local Secret."
   }
-  $password = $null
+  $credential = $null
   try {
     $encodedUrl = Invoke-Checked kubectl ($kube + @('get','secret',$expectedSecret,'-o','jsonpath={.data.DATABASE_URL}')) "Read approved local DATABASE_URL for $Service"
     try { $databaseUrl = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encodedUrl)) }
     catch { throw "Invalid DATABASE_URL encoding in the local $Service Secret." }
-    $password = Get-DisposableDatabasePassword $databaseUrl $Login
-    New-PostgresVerifier $password
+    $credential = Get-DisposableDatabaseCredential $databaseUrl $Service
+    [pscustomobject]@{
+      Login = $credential.Login
+      Verifier = if ($credential.Login -cnotin $ExistingLogins) { New-PostgresVerifier $credential.Password }
+    }
   } finally {
     $encodedUrl = $null
     $databaseUrl = $null
-    if ($password) { $password.Dispose() }
+    if ($credential) { $credential.Password.Dispose() }
   }
 }
 
@@ -126,8 +133,10 @@ function Invoke-RecoverySql([switch]$Inspect, [hashtable]$Verifiers) {
     "\set inspect $inspectMode"
     (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'recover-minikube.sql') -Raw)
   ) -join [Environment]::NewLine
+  $step = if ($Repair) { 'Repair disposable database. Check migrations, bootstrap TCP restriction, role membership and profile consistency' }
+          else { 'Verify disposable database. Check migrations, role membership and profile consistency' }
   Invoke-Checked docker ($docker + @('exec','-i',$container,'psql','-X','-q','-A','-t','--single-transaction',
-    '-v','ON_ERROR_STOP=1','-U','unitrack_local_test','-d','unitrack_test','-f','-')) 'Verify or repair disposable database. Check migrations, bootstrap TCP restriction, role membership and profile consistency' $inputSql
+    '-v','ON_ERROR_STOP=1','-U','unitrack_local_test','-d','unitrack_test','-f','-')) $step $inputSql
 }
 
 foreach ($tool in @('docker','curl','kubectl','minikube')) {
@@ -166,22 +175,26 @@ $authStatus = Invoke-Checked $curlPath @('--disable','--silent','--max-time','5'
   'NUL','--write-out','%{http_code}',"http://127.0.0.1:$LocalAuthPort/auth/v1/health") 'Check local Auth gateway'
 if ($authStatus -notin @('200','401','403')) { throw 'The local Auth gateway did not return an expected health response.' }
 
-$missing = @(Invoke-RecoverySql -Inspect -Verifiers @{})
-$serviceByLogin = @{
-  unitrack_users_local = 'users'
-  unitrack_equipment_local = 'equipment'
-  unitrack_loans_local = 'loans'
-}
-if ($missing | Where-Object { $_ -cnotin $serviceByLogin.Keys }) {
+$backendServices = @('users','equipment','loans')
+$existing = @(Invoke-RecoverySql -Inspect -Verifiers @{})
+if ($existing | Where-Object { $_ -cnotmatch '\Aunitrack_(users|equipment|loans)_(local|minikube_runtime)\z' }) {
   throw 'Unexpected login inventory from the disposable database.'
 }
-if ($missing -and -not $Repair) {
-  throw "Missing disposable service logins: $($missing -join ', '). An approved -Repair can restore them from the existing local Secrets."
+if (-not $Repair) {
+  $missing = @($backendServices | Where-Object {
+    "unitrack_${_}_local" -cnotin $existing -and "unitrack_${_}_minikube_runtime" -cnotin $existing
+  })
+  if ($missing.Count) {
+    throw "Missing supported disposable runtime login for: $($missing -join ', '). Review the local Deployment before approving repair."
+  }
 }
 $verifiers = @{}
 try {
-  foreach ($login in $missing) {
-    $verifiers[$login] = Get-LocalServiceVerifier $serviceByLogin[$login] $login
+  if ($Repair) {
+    foreach ($service in $backendServices) {
+      $selected = Get-LocalServiceRepair $service $existing
+      $verifiers[$selected.Login] = $selected.Verifier
+    }
   }
   $null = Invoke-RecoverySql -Verifiers $verifiers
 } finally {

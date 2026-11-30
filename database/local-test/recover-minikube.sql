@@ -1,5 +1,12 @@
 -- Run through recover-minikube.ps1 against the disposable Compose socket only.
 -- The PowerShell caller supplies a transaction and validated synthetic mapping.
+\if :inspect
+SET TRANSACTION READ ONLY;
+\elif :repair
+\else
+SET TRANSACTION READ ONLY;
+\endif
+
 DO $$
 BEGIN
   IF current_database() <> 'unitrack_test' OR session_user <> 'unitrack_local_test'
@@ -15,7 +22,12 @@ BEGIN
   THEN
     RAISE EXCEPTION 'Expected the migrated disposable database and synthetic baseline';
   END IF;
+END
+$$;
 
+\if :repair
+DO $$
+BEGIN
   -- The first host rule that could match the bootstrap login must reject it
   -- from all addresses and databases. No password or HBA contents are emitted.
   IF NOT EXISTS (
@@ -24,7 +36,7 @@ BEGIN
       WHERE type LIKE 'host%'
         AND ('all' = ANY(user_name) OR 'unitrack_local_test' = ANY(user_name)
              OR EXISTS (SELECT 1 FROM unnest(user_name) AS u WHERE u ~ '^[+@/]'))
-      ORDER BY line_number LIMIT 1
+      ORDER BY rule_number LIMIT 1
     ) AS first_rule
     WHERE type = 'host' AND auth_method = 'reject' AND address = 'all'
       AND 'all' = ANY(database) AND 'unitrack_local_test' = ANY(user_name)
@@ -34,15 +46,12 @@ BEGIN
   END IF;
 END
 $$;
+\endif
 
 \if :inspect
-SELECT name FROM (VALUES
-  ('unitrack_users_local'),
-  ('unitrack_equipment_local'),
-  ('unitrack_loans_local')
-) AS expected(name)
-WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = expected.name)
-ORDER BY name;
+SELECT rolname FROM pg_roles
+WHERE rolname ~ '^unitrack_(users|equipment|loans)_(local|minikube_runtime)$'
+ORDER BY rolname;
 \else
 \if :repair
 -- The approved passwords never leave PowerShell. Suppress logging of the
@@ -56,48 +65,62 @@ SELECT set_config('unitrack.recovery_verifiers', convert_from(decode(:'verifiers
 
 DO $$
 DECLARE
-  pair text[];
+  service text;
+  candidate text;
+  candidates text[];
+  approved jsonb := current_setting('unitrack.recovery_verifiers', true)::jsonb;
   valid_roles integer;
   verifier text;
 BEGIN
-  FOREACH pair SLICE 1 IN ARRAY ARRAY[
-    ['unitrack_users_local','unitrack_users_service'],
-    ['unitrack_equipment_local','unitrack_equipment_service'],
-    ['unitrack_loans_local','unitrack_loans_service']
-  ] LOOP
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = pair[1]) THEN
-      verifier := current_setting('unitrack.recovery_verifiers', true)::jsonb ->> pair[1];
-      IF verifier IS NULL OR verifier !~ '^SCRAM-SHA-256\$4096:[A-Za-z0-9+/]{22}==\$[A-Za-z0-9+/]{43}=:[A-Za-z0-9+/]{43}=$' THEN
-        RAISE EXCEPTION 'Missing approved credential for a disposable service login';
+  FOREACH service IN ARRAY ARRAY['users','equipment','loans'] LOOP
+    SELECT array_agg(name) INTO candidates
+    FROM (VALUES ('unitrack_' || service || '_local'),
+                 ('unitrack_' || service || '_minikube_runtime')) AS supported(name)
+    WHERE CASE WHEN approved IS NULL
+          THEN EXISTS (SELECT 1 FROM pg_roles WHERE rolname = name)
+          ELSE approved ? name END;
+
+    IF candidates IS NULL OR (approved IS NOT NULL AND cardinality(candidates) <> 1) THEN
+      RAISE EXCEPTION 'Expected a supported runtime login for %; check the disposable database and Deployment', service;
+    END IF;
+
+    FOREACH candidate IN ARRAY candidates LOOP
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = candidate) THEN
+        verifier := approved ->> candidate;
+        IF verifier IS NULL OR verifier !~ '^SCRAM-SHA-256\$4096:[A-Za-z0-9+/]{22}==\$[A-Za-z0-9+/]{43}=:[A-Za-z0-9+/]{43}=$' THEN
+          RAISE EXCEPTION 'Missing approved credential for a disposable service login';
+        END IF;
+        EXECUTE format(
+          'CREATE ROLE %I LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD %L IN ROLE %I',
+          candidate, verifier, 'unitrack_' || service || '_service');
       END IF;
-      EXECUTE format(
-        'CREATE ROLE %I LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD %L IN ROLE %I',
-        pair[1], verifier, pair[2]);
-    END IF;
 
-    SELECT count(*) INTO valid_roles
-    FROM pg_roles AS login
-    JOIN pg_auth_members AS membership ON membership.member = login.oid
-    JOIN pg_roles AS parent ON parent.oid = membership.roleid
-    WHERE login.rolname = pair[1] AND parent.rolname = pair[2]
-      AND login.rolcanlogin AND login.rolinherit AND NOT login.rolsuper AND NOT login.rolbypassrls
-      AND NOT login.rolcreatedb AND NOT login.rolcreaterole AND NOT login.rolreplication
-      AND NOT membership.admin_option AND membership.inherit_option
-      AND (SELECT count(*) FROM pg_auth_members WHERE member = login.oid) = 1;
-    IF valid_roles <> 1 THEN
-      RAISE EXCEPTION 'Missing or unexpected local service login membership';
-    END IF;
+      SELECT count(*) INTO valid_roles
+      FROM pg_roles AS login
+      JOIN pg_auth_members AS membership ON membership.member = login.oid
+      JOIN pg_roles AS parent ON parent.oid = membership.roleid
+      WHERE login.rolname = candidate AND parent.rolname = 'unitrack_' || service || '_service'
+        AND login.rolcanlogin AND login.rolinherit AND NOT login.rolsuper AND NOT login.rolbypassrls
+        AND NOT login.rolcreatedb AND NOT login.rolcreaterole AND NOT login.rolreplication
+        AND NOT membership.admin_option AND membership.inherit_option
+        AND (SELECT count(*) FROM pg_auth_members WHERE member = login.oid) = 1;
+      IF valid_roles <> 1 THEN
+        RAISE EXCEPTION 'Missing or unexpected local service login membership';
+      END IF;
+
+      IF (service = 'loans' AND (
+            has_table_privilege(candidate, 'public.profiles', 'SELECT')
+            OR has_table_privilege(candidate, 'public.equipment_items', 'SELECT')
+            OR NOT has_table_privilege(candidate, 'public.loans', 'SELECT')
+            OR NOT has_column_privilege(candidate, 'public.loans', 'student_confirmed_at', 'INSERT')
+          ))
+          OR (service = 'equipment' AND has_table_privilege(candidate, 'public.loans', 'SELECT'))
+          OR (service = 'users' AND has_table_privilege(candidate, 'public.reservations', 'SELECT'))
+      THEN
+        RAISE EXCEPTION 'Local service privilege checks failed';
+      END IF;
+    END LOOP;
   END LOOP;
-
-  IF has_table_privilege('unitrack_loans_local', 'public.profiles', 'SELECT')
-     OR has_table_privilege('unitrack_loans_local', 'public.equipment_items', 'SELECT')
-     OR has_table_privilege('unitrack_equipment_local', 'public.loans', 'SELECT')
-     OR has_table_privilege('unitrack_users_local', 'public.reservations', 'SELECT')
-     OR NOT has_table_privilege('unitrack_loans_local', 'public.loans', 'SELECT')
-     OR NOT has_column_privilege('unitrack_loans_local', 'public.loans', 'student_confirmed_at', 'INSERT')
-  THEN
-    RAISE EXCEPTION 'Local service privilege checks failed';
-  END IF;
 END
 $$;
 

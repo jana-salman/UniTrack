@@ -25,7 +25,7 @@ The hosted project, its publishable key, and its six mappings were unavailable f
 
 Start Docker Desktop, your known local Minikube profile, and your unlinked local Auth project. Keep PostgreSQL on the loopback binding specified by the [database harness](../database/local-test/README.md). If the tmpfs data has been lost, the harness must initialize a fresh, dedicated disposable project and apply its migrations. The harness refuses to reuse an existing project. Inspect old state and obtain approval for any removal or reset. Recovery does not start, recreate, or delete containers or Kubernetes resources.
 
-Before exposing a freshly initialized disposable database to Pods, restore the bootstrap TCP restriction documented in the database harness. Have the local operator ensure the following is the first host rule that can match the bootstrap user in the disposable container's pg_hba.conf. Keep Unix socket administration available and reload PostgreSQL configuration. The check requires this rule to apply to all host addresses.
+Verification mode requires the disposable server's Unix socket and loopback-published port. It runs a read-only SQL transaction and does not require an HBA edit. The loopback binding limits exposure, but Minikube can reach that listener through its host gateway. Before approving a repair, have the local operator review the disposable server's pg_hba.conf and back up that file privately. With approval, place the following rule before any host rule that could match the bootstrap login. Keep the local socket rule and the runtime logins' password-authentication rules intact. Reload with SELECT pg_reload_conf() through the disposable server's administrative Unix socket and confirm PostgreSQL has accepted the configuration. Repair checks that the first applicable host rule rejects bootstrap TCP access at all addresses and that the file has no parse errors or unapplied changes. The script makes no HBA edits.
 
 ~~~text
 host all unitrack_local_test all reject
@@ -34,11 +34,11 @@ host all unitrack_local_test all reject
 Run verify first from the repository root. The Auth HTTP check tests a loopback gateway on port 54321 by default. Specify LocalAuthPort for a different loopback port. The command checks the local Docker context, dedicated Compose labels and loopback PostgreSQL port, local Minikube node identity, synthetic schema markers, and restricted service role memberships. It then verifies rollout status and each active Pod's readiness and /health.
 
 ~~~powershell
-.databaselocal-testecover-minikube.ps1
-.databaselocal-testecover-minikube.ps1 -SyntheticProfiles '<private-local-fixture-map.json>'
+./database/local-test/recover-minikube.ps1 -SyntheticProfiles '<private-local-fixture-map.json>'
+kubectl --context=minikube --namespace=unitrack get pods
 ~~~
 
-Store the optional map outside Git, with exactly four objects. In the unlinked local Supabase project's Authentication dashboard, confirm each synthetic email and UUID before preparing the map. Verify the assigned application roles and lab separately. The values below are examples. The script checks the supplied UUID, email, role, and lab against the disposable database and requires lab 7001. Earlier maps can omit labId, which defaults to 7001. The Auth health probe verifies reachability. Identity verification in the local dashboard and the final browser login remain operator checks.
+Store the optional map outside Git, with exactly four objects. In the unlinked local Supabase project's Authentication dashboard, confirm each synthetic email and UUID before preparing the map. Both unitrack-test- and unitrack-local-test- aliases are supported under the approved AUB domains. Verify the assigned application roles and lab separately. The values below are examples. The script checks the exact supplied UUID, email, role, and lab against the disposable database and requires lab 7001. Earlier maps can omit labId, which defaults to 7001. The Auth health probe verifies reachability. Identity verification in the local dashboard and the final browser login remain operator checks.
 
 ~~~json
 [
@@ -52,12 +52,13 @@ Store the optional map outside Git, with exactly four objects. In the unlinked l
 Once the local target and mapping are verified, opt in to repair with:
 
 ~~~powershell
-.databaselocal-testecover-minikube.ps1 -Repair -SyntheticProfiles '<private-local-fixture-map.json>'
+./database/local-test/recover-minikube.ps1 -Repair -SyntheticProfiles '<private-local-fixture-map.json>'
+kubectl --context=minikube --namespace=unitrack get pods
 ~~~
 
-The default check reports missing standard login names without reading Secret values. Repair requires permission to read the named local Secret for each missing login. It checks that the Deployment uses the expected Secret key and that the connection settings identify the expected login and the disposable database at host.minikube.internal:55433. Repair uses the existing password from that Secret to generate a PostgreSQL SCRAM verifier in memory. Use the existing printable ASCII local password format and avoid concurrent credential changes. Passwords stay out of command arguments, files, and output. A Secret lookup or validation failure stops repair before database writes. The repair transaction retains existing passwords and Kubernetes Secrets, and inserts missing local mapped profiles. It may correct the two original harness profiles' legacy test emails when their UUID, role, and lab match. A conflicting existing profile or unexpected membership aborts the transaction.
+The default check validates the supported runtime logins present for each service and reports a service with no supported login. It reads no Secret values. Pod readiness then exercises the configured database connection. The kubelet probes do not expose or identify the selected credential. Repair requires permission to read the three named local Secrets so it can identify the exact login each Deployment uses. It checks the expected Secret key and the disposable database at host.minikube.internal:55433. Only a missing configured login gets a PostgreSQL SCRAM verifier derived from its Secret password in memory. Use the existing printable ASCII local password format and avoid concurrent credential changes. Passwords stay out of command arguments, files, and output. A Secret lookup or validation failure stops repair before database writes. The repair transaction retains existing passwords and Kubernetes Secrets, and inserts missing local mapped profiles. It may correct the two original harness profiles' legacy test emails when their UUID, role, and lab match. A conflicting existing profile or unexpected membership aborts the transaction.
 
-This workflow expects unitrack_users_local, unitrack_equipment_local, and unitrack_loans_local. If the deployment uses custom local login names, provision those privately through the local operator. Recovery has no Auth-admin access. Verify identity and project selection with the isolated browser login after the readiness and health checks pass.
+Supported login names are unitrack_users_minikube_runtime, unitrack_equipment_minikube_runtime, and unitrack_loans_minikube_runtime, plus the original unitrack_users_local, unitrack_equipment_local, and unitrack_loans_local names. Each must inherit only its corresponding restricted service group. Recovery has no Auth-admin access. Confirm four 1/1 Ready Pods and verify identity and project selection with isolated browser login after the health checks pass.
 
 ## Acceptance evidence and follow-up
 
