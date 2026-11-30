@@ -65,27 +65,21 @@ function Read-Release($Path) {
     if (@($release.images.PSObject.Properties.Name).Count -ne 3) {
         throw 'Release metadata must contain exactly the three backend images.'
     }
-    $legacy = $release.images.users -is [string] -and $release.images.users.StartsWith('ghcr.io/jana-salman/unitrack-users@')
-    $privateFamily = [regex]::Match([string]$release.images.users, '\Aghcr\.io/jana-salman/(unitrack-ghcr-[a-z0-9]{1,20})-users@')
-    if (-not $legacy -and -not $privateFamily.Success) {
-        throw 'The Users image must be an exact digest in an approved GHCR package family.'
-    }
-    $prefix = if ($legacy) { 'unitrack' } else { $privateFamily.Groups[1].Value }
     foreach ($name in @('users', 'equipment', 'loans')) {
         if ($release.images.$name -isnot [string] -or
-            $release.images.$name -cnotmatch "\Aghcr\.io/jana-salman/$prefix-$name@sha256:[a-f0-9]{64}\z") {
-            throw "Release image for $name must be an exact digest in the approved GHCR package family."
+            $release.images.$name -cnotmatch "\Aghcr\.io/jana-salman/unitrack-$name@sha256:[a-f0-9]{64}\z") {
+            throw "Release image for $name must be an exact digest in the approved GHCR package."
         }
     }
+    $historical = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'releases/step4c1.json') -Raw | ConvertFrom-Json
+    $legacy = $release.runId -eq $historical.runId
     if ($legacy) {
-        $historical = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'releases/step4c1.json') -Raw | ConvertFrom-Json
         if ($release.revision -cne $historical.revision -or $release.runId -ne $historical.runId -or $release.attempt -ne $historical.attempt -or
             @('users', 'equipment', 'loans').Where({ $release.images.$_ -cne $historical.images.$_ }).Count) {
             throw 'Only the existing Step 4C.1 release may use the historical public packages.'
         }
     }
     $release | Add-Member -NotePropertyName LegacyPublic -NotePropertyValue $legacy -Force
-    $release | Add-Member -NotePropertyName PackagePrefix -NotePropertyValue $prefix -Force
     return $release
 }
 
@@ -110,11 +104,18 @@ function Assert-CiRelease($Release) {
     $jobs = (Get-CiMetadata "$base/jobs").jobs
     $requiredJobs = @('Test, lint, type-check, and build') + ('users','equipment','loans','web' | ForEach-Object {
         if ($Release.LegacyPublic) { "Publish $_ image" }
-        else { "Publish $_ private image ($($Release.PackagePrefix)-$_)" }
+        else { "Publish $_ audited public image" }
     })
     foreach ($jobName in $requiredJobs) {
-        if (@($jobs | Where-Object { $_.name -ceq $jobName -and $_.conclusion -ceq 'success' }).Count -ne 1) {
+        $job = @($jobs | Where-Object { $_.name -ceq $jobName -and $_.conclusion -ceq 'success' })
+        if ($job.Count -ne 1) {
             throw "Required CI job did not succeed in the selected attempt: $jobName."
+        }
+        if (-not $Release.LegacyPublic -and $jobName -like 'Publish *' -and
+            @($job[0].steps | Where-Object {
+                $_.name -ceq 'Audit exact image config and every layer before public release' -and $_.conclusion -ceq 'success'
+            }).Count -ne 1) {
+            throw "Required image audit did not succeed in the selected attempt: $jobName."
         }
     }
 }
@@ -131,17 +132,10 @@ function Assert-RegistryRelease($Release) {
     foreach ($name in @('users', 'equipment', 'loans')) {
         $reference = $Release.images.$name
         $package, $digest = $reference -split '@', 2
-        if (-not $Release.LegacyPublic) {
-            $discard = if ([Environment]::OSVersion.Platform -eq 'Win32NT') { 'NUL' } else { '/dev/null' }
-            $status = Invoke-Tool curl @('--disable', '--silent', '--show-error', '--max-time', '15',
-                '--output', $discard, '--write-out', '%{http_code}', '--get', '--data-urlencode', 'service=ghcr.io',
-                '--data-urlencode', "scope=repository:$($package.Substring(8)):pull", 'https://ghcr.io/token') "Check anonymous GHCR access for $name"
-            if ($status -cnotin @('401', '403')) { throw "GHCR did not deny anonymous pulls for $name." }
-        }
         $tag = "$($package):sha-$($Release.revision)-run-$($Release.runId)-$($Release.attempt)"
-        $published = Invoke-Docker @('buildx', 'imagetools', 'inspect', '--format', '{{.Manifest.Digest}}', $tag) "GHCR metadata for $name (check approved read-only login)"
+        $published = Invoke-Docker @('buildx', 'imagetools', 'inspect', '--format', '{{.Manifest.Digest}}', $tag) "GHCR tag metadata for $name"
         if ($published -cne $digest) { throw "CI version tag and approved digest differ for $name." }
-        $config = Invoke-Docker @('buildx', 'imagetools', 'inspect', '--format', '{{json .Image}}', $reference) "Exact GHCR digest metadata for $name (check approved read-only login)" | ConvertFrom-Json
+        $config = Invoke-Docker @('buildx', 'imagetools', 'inspect', '--format', '{{json .Image}}', $reference) "Exact GHCR digest metadata for $name" | ConvertFrom-Json
         if ($config.os -cne 'linux' -or $config.architecture -cne 'amd64') {
             throw "Expected a single linux/amd64 image for $name."
         }

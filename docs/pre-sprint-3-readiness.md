@@ -63,6 +63,24 @@ Supported login names are unitrack_users_minikube_runtime, unitrack_equipment_mi
 ## Acceptance evidence and follow-up
 
 - Workspace tests exercise the role routing, login service, signed gateway and backend permission checks, reservations, handover and return behavior. The isolated PostgreSQL suites exercise the migration, kit, session-affine reservation paths, custody and handover records with restricted roles. Run the browser login and complete operation chain separately with the local fixtures.
-- Check the release CI run before selecting a release. CI validates pull requests and pushes. Future private publishing requires an owner-approved manual dispatch on main. At the audited main revision, validation passed but all four legacy publishing jobs stopped at the anonymous-pull protection step. The historical manifest references responded successfully to anonymous manifest HEAD checks. Follow the [GHCR owner checklist](ghcr-publishing.md#access-and-the-first-publication) before planning a private release.
+- Check the release CI run before selecting images. New publishing uses the existing public package names with a pre-push image audit and exact-SHA approval. See the [publishing runbook](ghcr-publishing.md).
 - Keep the approved digest-based Minikube workflow. The current local automation tests cover rendering, preflight, rollout, and recovery with simulated external operations. Live acceptance still requires a verified local Docker/Minikube/isolated Auth environment.
 - The audit found development dependency advisories affecting Vitest/tinypool and the lint/test toolchain. Review remediation in a separate change and keep any development test services isolated. The production-only npm audit reported no findings at the audited revision.
+
+## Class demonstration
+
+Use the running isolated installation and the existing synthetic accounts. Check the disposable PostgreSQL service and unlinked local Auth project in verification mode first. No rollout, repair, replica change, or database reset is needed for a healthy installation.
+
+~~~powershell
+./database/local-test/recover-minikube.ps1 -SyntheticProfiles '<path-to-verified-synthetic-map.json>'
+kubectl --context=minikube --namespace=unitrack get deployments,pods,services,configmaps
+kubectl --context=minikube --namespace=unitrack rollout history deployment/web
+kubectl --context=minikube --namespace=unitrack port-forward service/web 4300:3000
+~~~
+
+1. Open http://localhost:4300 in a dedicated browser profile. Sign in with a synthetic Student account through the normal form. Verify the dashboard, refresh, catalogue search and filters, equipment detail and availability. Select an eligible, available demo item in the synthetic lab and submit a reservation. Check it appears in My Reservations.
+2. Sign out. Verify the protected dashboard redirects to login. Sign in as the synthetic Lab Assistant for the same lab and open the eligible pickup. Complete the required checks and handover. Verify the item is checked out and the Student's reservation shows the loan.
+3. Record a return, save the required condition information, and verify that the loan closes and the equipment state matches the condition. Verify the reservation, loan, condition records, and item status history on the disposable PostgreSQL database. Use the [existing handover verification guide](handover-s2-09.md) for the SQL checks and its fixture-specific identifiers.
+4. Show the Professor and Lab Manager dashboards with their synthetic accounts and verify the Student cannot open management routes. Use separate, explicitly approved disposable tests for a live scale change, image update, or forced rollback. The healthy demo cluster needs only the readiness and health checks above.
+
+If the browser origin differs, use the port that matches the running Web deployment's PUBLIC_WEB_ORIGIN. Use the environment-specific Web build already installed on the laptop. The CI Web image is for smoke tests. Keep passwords, JWTs, Secret output, and connection strings out of the demonstration.

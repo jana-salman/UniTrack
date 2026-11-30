@@ -1,0 +1,105 @@
+"""Fail-closed, read-only check of the config and every layer in a Docker save."""
+
+import argparse
+import json
+import re
+import sys
+import tarfile
+from pathlib import PurePosixPath
+
+
+class AuditError(Exception):
+    pass
+
+
+RULES = {
+    "private key": rb"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----[\r\n]+[a-zA-Z0-9+/=]{32}",
+    "GitHub credential": rb"(?:gh[pousr]_[a-zA-Z0-9]{36,255}|github_pat_[a-zA-Z0-9_]{40,255})",
+    "Supabase secret": rb"sb_secret_[a-zA-Z0-9_-]{20,128}",
+    "cloud access key": rb"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
+    "live payment credential": rb"(?:sk|rk)_live_[a-zA-Z0-9]{16,128}",
+    "database URI with credentials": rb"postgres(?:ql)?://[^\s/:@]{1,96}:[^\s/@]{1,192}@[a-zA-Z0-9.-]{1,128}",
+}
+PATTERNS = {name: re.compile(pattern) for name, pattern in RULES.items()}
+SENSITIVE_NAMES = re.compile(
+    r"^(?:\.env(?:\..*)?|\.npmrc|\.netrc|\.ssh|\.aws|\.vercel|credentials(?:\..*)?|secrets(?:\..*)?)$"
+    r"|\.(?:key|p12|pfx|dump|backup|dpapi)$", re.IGNORECASE
+)
+SENSITIVE_ENV = re.compile(r"DATABASE_URL|PGPASSWORD|SECRET|TOKEN|PASSWORD|CREDENTIAL|PRIVATE_KEY|SUPABASE", re.IGNORECASE)
+
+
+def audit_bytes(data):
+    for name, pattern in PATTERNS.items():
+        if pattern.search(data):
+            raise AuditError(f"Potential {name} detected")
+
+
+def audit_config(raw, revision=None, target=None):
+    audit_bytes(raw)
+    image = json.loads(raw)
+    config = image["config"]
+    if any(SENSITIVE_ENV.search(entry.partition("=")[0]) for entry in config.get("Env") or []):
+        raise AuditError("Unexpected credential-related runtime environment key")
+    if revision is not None:
+        labels = config["Labels"]
+        if (
+            image.get("os") != "linux"
+            or image.get("architecture") != "amd64"
+            or labels.get("org.opencontainers.image.source") != "https://github.com/jana-salman/UniTrack"
+            or labels.get("org.opencontainers.image.revision") != revision
+            or labels.get("org.opencontainers.image.title") != f"UniTrack {target}"
+        ):
+            raise AuditError("Saved image metadata does not match the reviewed build")
+
+
+def audit_layer(stream):
+    with tarfile.open(fileobj=stream, mode="r|*") as layer:
+        for member in layer:
+            paths = (member.name, member.linkname)
+            if any(SENSITIVE_NAMES.search(part) for path in paths for part in PurePosixPath(path).parts):
+                raise AuditError("Potential credential or backup path detected")
+            audit_bytes(json.dumps([paths, member.pax_headers]).encode())
+            if member.isfile():
+                previous = b""
+                with layer.extractfile(member) as file:
+                    while chunk := file.read(1024 * 1024):
+                        data = previous + chunk
+                        audit_bytes(data)
+                        previous = data[-512:]
+
+
+def audit_archive(path, reference, revision, target):
+    with tarfile.open(path, mode="r:*") as archive:
+        with archive.extractfile("manifest.json") as file:
+            records = json.load(file)
+        if len(records) != 1 or records[0].get("RepoTags") != [reference]:
+            raise AuditError("Docker archive does not identify the exact image to publish")
+        record = records[0]
+        with archive.extractfile(record["Config"]) as file:
+            audit_config(file.read(), revision, target)
+        if not record["Layers"]:
+            raise AuditError("Docker archive contains no layers")
+        for name in record["Layers"]:
+            with archive.extractfile(name) as file:
+                audit_layer(file)
+        return len(record["Layers"])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("archive")
+    parser.add_argument("reference")
+    parser.add_argument("revision")
+    parser.add_argument("target")
+    args = parser.parse_args()
+    try:
+        layers = audit_archive(args.archive, args.reference, args.revision, args.target)
+    except AuditError as error:
+        sys.exit(f"Image audit failed: {error}. Review privately before publishing.")
+    except (KeyError, ValueError, TypeError, OSError, EOFError, tarfile.TarError):
+        sys.exit("Image audit failed: could not read the complete image archive.")
+    print(f"Image audit passed for the config and all {layers} layers.")
+
+
+if __name__ == "__main__":
+    main()

@@ -10,17 +10,7 @@ Step 4C.2 automates image-only updates to an existing healthy UniTrack installat
 - Keep the disposable PostgreSQL service and the unlinked local Supabase Auth project running. Before any rollout, ensure the Web runtime PUBLIC_WEB_ORIGIN matches your browser URL exactly and keep the existing approved email-domain policy. If the origin differs from the tracked overlay, reflect the existing local setting in runtime-env.yaml before running. Keep credentials in the existing Secret references.
 - Keep the previous four images cached throughout deployment and rollback verification. Avoid concurrent manual deployments, configuration changes, cluster rebuilds, or image pruning.
 
-Authenticate Docker to private GHCR with an already authorized workstation credential store. For a provisioned read-only credential with package access, use Docker login with standard input. This example prompts securely and uses the default Docker context.
-
-~~~powershell
-$ghcr = Get-Credential -Message 'Enter your approved read-only GHCR credential'
-try {
-    $ghcr.GetNetworkCredential().Password | docker --context desktop-linux login ghcr.io --username $ghcr.UserName --password-stdin
-    if ($LASTEXITCODE -ne 0) { throw 'GHCR login failed.' }
-} finally { Remove-Variable ghcr }
-~~~
-
-GHCR credentials stay in the workstation's Docker credential store. Availability checks use registry manifest and image configuration metadata. Apply pulls only the three approved backend digests. Kubernetes uses imagePullPolicy Never with local images and needs no GHCR pull secret.
+The approved backend packages are public. Use exact digests for pulls. Kubernetes uses its preloaded images with imagePullPolicy Never and needs no GHCR credentials.
 
 Configure public Auth inputs for the current PowerShell process.
 
@@ -36,7 +26,7 @@ Use the public key that belongs to the isolated Auth origin. The Web server reac
 
 ## Select and verify a release
 
-The default approval record in [step4c1.json](../scripts/releases/step4c1.json) selects PR #35's three backend digests from revision 6fd621a08dd1aa2d7226afb254410fe4d3853ccd, [Actions run 46289628030, attempt 1](https://github.com/jana-salman/UniTrack/actions/runs/46289628030). This record remains valid at its original public-package pins. For a future private release, review the successful approved manual dispatch on main, confirm all four private publish jobs succeeded, and copy the exact three backend digest references. Use a separate approval file, following this format.
+The default approval record in [step4c1.json](../scripts/releases/step4c1.json) selects PR #35's three backend digests from revision 6fd621a08dd1aa2d7226afb254410fe4d3853ccd, [Actions run 46289628030, attempt 1](https://github.com/jana-salman/UniTrack/actions/runs/46289628030). This record remains valid at its original public-package pins. For a future audited public release, review the successful approved manual dispatch on main, confirm all four audited public publish jobs succeeded, and copy the exact three backend digest references. Use a separate approval file, following this format.
 
 ~~~json
 {
@@ -44,14 +34,14 @@ The default approval record in [step4c1.json](../scripts/releases/step4c1.json) 
   "runId": "<Actions run ID>",
   "attempt": 1,
   "images": {
-    "users": "ghcr.io/jana-salman/<approved-prefix>-users@sha256:<64 lowercase hexadecimal characters>",
-    "equipment": "ghcr.io/jana-salman/<approved-prefix>-equipment@sha256:<64 lowercase hexadecimal characters>",
-    "loans": "ghcr.io/jana-salman/<approved-prefix>-loans@sha256:<64 lowercase hexadecimal characters>"
+    "users": "ghcr.io/jana-salman/unitrack-users@sha256:<64 lowercase hexadecimal characters>",
+    "equipment": "ghcr.io/jana-salman/unitrack-equipment@sha256:<64 lowercase hexadecimal characters>",
+    "loans": "ghcr.io/jana-salman/unitrack-loans@sha256:<64 lowercase hexadecimal characters>"
   }
 }
 ~~~
 
-Fetch origin/main first. The script verifies local Git ancestry and queries GitHub for the specific successful run attempt and validation and publishing jobs. New releases must use one owner-approved private package family whose prefix starts with unitrack-ghcr-. The workflow job names must identify that same family. The script requires anonymous access to be denied and compares each CI version tag digest with the corresponding approved immutable reference. It then reads the immutable image's OCI source, revision, target, OS, and architecture metadata directly from GHCR. Apply verifies the pulled image again and checks that the archive and Minikube CRI resolve the expected identity. A missing, deleted, or moved tag fails preflight. This provenance check relies on GitHub Actions metadata, the reviewed run summaries, and trusted GHCR package writers. The workflow does not publish a signed digest attestation. A version tag serves as a metadata cross-check and is never used for a pull or a Kubernetes update.
+Fetch origin/main first. The script checks local Git ancestry and the exact successful GitHub Actions attempt. A new release requires an approved manual dispatch on main and each of the four public publishing jobs to have passed its image audit. It compares the version-tag digest against the approved immutable reference and checks the image's OCI source, revision, target, and platform. Apply checks the pulled archive and the Minikube runtime identity again. The version tag is used only as a metadata cross-check. The Step 4C.1 historical pins keep their original provenance checks.
 
 ## Run dry run and Apply
 
