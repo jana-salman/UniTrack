@@ -35,6 +35,9 @@ jobs:
       - name: Install locked dependencies
         run: npm ci
 
+      - name: Verify GHCR privacy guard with mocked responses
+        run: bash .github/scripts/test-private-ghcr.sh
+
       - name: Build shared packages
         run: npm run build:packages
 
@@ -71,9 +74,12 @@ jobs:
         run: npm run build --workspace=@unitrack/loans
 
   publish:
-    name: Publish ${{ matrix.target }} image
+    name: Publish ${{ matrix.target }} private image
     needs: validate
-    if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'jana-salman/UniTrack' }}
+    if: >-
+      ${{ success() && github.event_name == 'workflow_dispatch' &&
+          github.ref == 'refs/heads/main' && github.repository == 'jana-salman/UniTrack' &&
+          vars.UNITRACK_GHCR_APPROVED_SHA == github.sha }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -99,7 +105,7 @@ jobs:
             tag_prefix: sha
             description: UniTrack Loans service
     env:
-      IMAGE_REF: ghcr.io/jana-salman/unitrack-${{ matrix.target }}:${{ matrix.tag_prefix }}-${{ github.sha }}-run-${{ github.run_id }}-${{ github.run_attempt }}
+      IMAGE_REF: ghcr.io/jana-salman/unitrack-private-${{ matrix.target }}:${{ matrix.tag_prefix }}-${{ github.sha }}-run-${{ github.run_id }}-${{ github.run_attempt }}
       TARGET: ${{ matrix.target }}
       DOCKER_BUILD_RECORD_UPLOAD: "false"
 
@@ -140,16 +146,7 @@ jobs:
 
       - name: Reject packages that allow anonymous pulls
         shell: bash
-        run: |
-          package=${IMAGE_REF#ghcr.io/}
-          package=${package%:*}
-          status=$(curl --silent --show-error --max-time 15 --output /dev/null \
-            --write-out '%{http_code}' --get --data-urlencode 'service=ghcr.io' \
-            --data-urlencode "scope=repository:$package:pull" https://ghcr.io/token)
-          case "$status" in
-            401|403) ;;
-            *) echo 'GHCR did not deny anonymous pulls. Check package visibility before publishing.' >&2; exit 1 ;;
-          esac
+        run: bash .github/scripts/assert-private-ghcr.sh "${IMAGE_REF%:*}"
 
       - name: Sign in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -158,10 +155,11 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push image and record registry digest
+      - name: Push image and verify private registry digest
         shell: bash
         run: |
           docker push "$IMAGE_REF"
+          bash .github/scripts/assert-private-ghcr.sh "${IMAGE_REF%:*}"
           digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE_REF")
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           printf '### %s\n\nTag: `%s`\n\nDigest reference: `%s@%s`\n' \

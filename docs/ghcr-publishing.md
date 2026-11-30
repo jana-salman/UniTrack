@@ -4,14 +4,10 @@
 
 GitHub documents that a public package cannot be made private again. The publisher intentionally stops when anonymous access is possible. Preserve existing package names, tags, and digest references while the owner reviews the release path. See [GitHub's package visibility documentation](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility).
 
-1. The owner opens the Packages tab of the publishing account, then Package settings for unitrack-web, unitrack-users, unitrack-equipment, and unitrack-loans. Record the visibility and current digest pins privately. Check the package's Actions access independently of its visibility.
-2. If the packages are public, obtain separate approval for new private names and a migration plan. Keep the current packages and deployed digest references available during migration. For example, a separate reviewed change could reserve unitrack-private-web, unitrack-private-users, unitrack-private-equipment, and unitrack-private-loans under the same owner. Update the image names in .github/workflows/unitrack-ci.yml, the allowed package names and CI tag checks in scripts/MinikubeDeployment.psm1, and the new approved release metadata and Minikube overlay pins together. Keep the historical release file and old image references available for rollback. Grant only the publishing repository the required Actions access and give operators the required read access on the new packages.
-3. After the approved change reaches main, verify that anonymous manifest requests for the new packages are denied, the main-push workflow publishes all four images, and an authorized read-only account can resolve all three backend digests. Verify the new run, source revision, and OCI labels before approving the pins. The CI Web image contains synthetic Auth settings and is for smoke testing.
+The historical Step 4C.1 backend digests stay in the committed overlay and [release record](../scripts/releases/step4c1.json). A private release uses a separate JSON record after all four publish jobs succeed. The deployment command renders the approved private image references into its generated overlay. Keep the previous generated overlay and cached images for rollback.
 
 The `validate` job runs workspace tests, linting, type checks, and production
-builds. On a push to `main` in `jana-salman/UniTrack`, a successful validation
-starts the four `publish` jobs for that commit. Pull requests and manual runs
-get validation only.
+builds. Pull requests and pushes to `main` run validation only. The four publish jobs require successful validation, a manual dispatch on `main` in `jana-salman/UniTrack`, and a repository variable matching the exact run SHA.
 
 Each publishing job checks out the validated commit, builds its existing
 Dockerfile target for `linux/amd64`, and checks the loaded image before signing
@@ -22,10 +18,10 @@ outside the scope of the check.
 
 | Package | Tag format | Purpose |
 | --- | --- | --- |
-| `ghcr.io/jana-salman/unitrack-web` | `ci-test-sha-<full-sha>-run-<run-id>-<attempt>` | Non-production compilation and smoke testing |
-| `ghcr.io/jana-salman/unitrack-users` | `sha-<full-sha>-run-<run-id>-<attempt>` | Users service |
-| `ghcr.io/jana-salman/unitrack-equipment` | `sha-<full-sha>-run-<run-id>-<attempt>` | Equipment service |
-| `ghcr.io/jana-salman/unitrack-loans` | `sha-<full-sha>-run-<run-id>-<attempt>` | Loans service |
+| `ghcr.io/jana-salman/unitrack-private-web` | `ci-test-sha-<full-sha>-run-<run-id>-<attempt>` | Non-production compilation and smoke testing |
+| `ghcr.io/jana-salman/unitrack-private-users` | `sha-<full-sha>-run-<run-id>-<attempt>` | Users service |
+| `ghcr.io/jana-salman/unitrack-private-equipment` | `sha-<full-sha>-run-<run-id>-<attempt>` | Equipment service |
+| `ghcr.io/jana-salman/unitrack-private-loans` | `sha-<full-sha>-run-<run-id>-<attempt>` | Loans service |
 
 All images carry the source repository and full commit SHA as OCI labels. The
 run ID and attempt number prevent the workflow from reusing a version tag on
@@ -39,14 +35,19 @@ using a published set.
 Publishing uses the repository's short-lived `GITHUB_TOKEN`. Only the
 publishing jobs have `packages: write`. The source label links the packages
 to the repository. GHCR makes new packages private by default, and the
-publishing job stops if the target package allows anonymous pulls. For a
-pre-existing private package, check that UniTrack has write access in the
-package's GitHub Actions access settings before the first run.
+workflow requires HTTP 401 or 403 from the anonymous token request both before login and after push. All other statuses and transport failures stop the job. An anonymous denial establishes that the probe was denied. The owner must check package existence and visibility in GitHub.
 
-Review the workflow in a pull request and confirm that only validation runs
-there. After an authorized merge, the resulting push to `main` is the first
-publication test. Verify that validation passes, all four publishing jobs
-succeed, each digest is recorded, and the new packages are private in GitHub.
+1. Approve creation or use of the four names above and the initial publication of a specific full commit SHA on `main`. Check the publishing account's **Packages** tab for name collisions. If an intended name already exists, verify it is private and owned by the expected account. With separate approval if needed, give the UniTrack repository **Write** under **Manage Actions access** for that package. A successful first push of an unused name creates a private package by default and links it to the publishing repository. See [GitHub's Container registry documentation](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry).
+2. After the reviewed workflow is on `main`, confirm the branch head is the approved SHA. In **Settings → Secrets and variables → Actions → Variables**, create or update the repository variable `UNITRACK_GHCR_APPROVED_SHA` with that SHA. Then manually dispatch **Actions → UniTrack CI → Run workflow** on `main`. Verify the queued run's commit. Keep the variable absent outside an approved publication window and remove it after that run ends. Approve any repeat publication before dispatching or rerunning it.
+3. Verify all four jobs succeed, both privacy checks pass, and each job records the full digest. Check that all four packages show **Private** in GitHub. Grant only approved operators the minimum read access needed. Verify their access to all three backend digests and check the run, revision, OCI source, and digest before creating an approved release record. Do not use a partial publication. If a check fails, leave the existing Minikube release selected and investigate before approving another run.
+
+For a read-only preflight, run the guard from a Bash shell and pass each of the four package names above. This makes an unauthenticated registry request and never invokes a registry push.
+
+```bash
+for service in web users equipment loans; do
+  bash .github/scripts/assert-private-ghcr.sh "ghcr.io/jana-salman/unitrack-private-${service}" || break
+done
+```
 
 ## Web configuration and later deployment
 
