@@ -38,11 +38,14 @@ Run verify first from the repository root. The Auth HTTP check tests a loopback 
 .databaselocal-testecover-minikube.ps1 -SyntheticProfiles '<private-local-fixture-map.json>'
 ~~~
 
-Store the optional map outside Git, with exactly four objects of this shape. Use the exact UUID from the isolated Auth project's dashboard for each synthetic email. The example shows one object and 7001 is the fixed disposable lab used by recovery.
+Store the optional map outside Git, with exactly four objects. In the unlinked local Supabase project's Authentication dashboard, confirm each synthetic email and UUID before preparing the map. Verify the assigned application roles and lab separately. The values below are examples. The script checks the supplied UUID, email, role, and lab against the disposable database and requires lab 7001. Earlier maps can omit labId, which defaults to 7001. The Auth health probe verifies reachability. Identity verification in the local dashboard and the final browser login remain operator checks.
 
 ~~~json
 [
-  { "id": "<local-auth-uuid>", "email": "unitrack-test-student@mail.aub.edu", "role": "student" }
+  { "id": "00000000-0000-4000-8000-000000000011", "email": "unitrack-test-student@mail.aub.edu", "role": "student", "labId": 7001 },
+  { "id": "00000000-0000-4000-8000-000000000012", "email": "unitrack-test-assistant@mail.aub.edu", "role": "lab_assistant", "labId": 7001 },
+  { "id": "00000000-0000-4000-8000-000000000013", "email": "unitrack-test-professor@mail.aub.edu", "role": "professor", "labId": 7001 },
+  { "id": "00000000-0000-4000-8000-000000000014", "email": "unitrack-test-manager@mail.aub.edu", "role": "lab_manager", "labId": 7001 }
 ]
 ~~~
 
@@ -52,7 +55,7 @@ Once the local target and mapping are verified, opt in to repair with:
 .databaselocal-testecover-minikube.ps1 -Repair -SyntheticProfiles '<private-local-fixture-map.json>'
 ~~~
 
-The default check reports missing standard login names. With Repair, enter the approved password already used by the corresponding local Kubernetes Secret when prompted. The prompt masks input and appears only for a missing login. Use a printable ASCII local password. Passwords are converted to PostgreSQL SCRAM verifiers in memory and kept out of command arguments, files, and output. The repair transaction retains existing passwords and Kubernetes Secrets, and inserts missing local mapped profiles. It may correct the two original harness profiles' legacy test emails when their UUID, role, and lab match. A conflicting existing profile or unexpected membership aborts the transaction.
+The default check reports missing standard login names without reading Secret values. Repair requires permission to read the named local Secret for each missing login. It checks that the Deployment uses the expected Secret key and that the connection settings identify the expected login and the disposable database at host.minikube.internal:55433. Repair uses the existing password from that Secret to generate a PostgreSQL SCRAM verifier in memory. Use the existing printable ASCII local password format and avoid concurrent credential changes. Passwords stay out of command arguments, files, and output. A Secret lookup or validation failure stops repair before database writes. The repair transaction retains existing passwords and Kubernetes Secrets, and inserts missing local mapped profiles. It may correct the two original harness profiles' legacy test emails when their UUID, role, and lab match. A conflicting existing profile or unexpected membership aborts the transaction.
 
 This workflow expects unitrack_users_local, unitrack_equipment_local, and unitrack_loans_local. If the deployment uses custom local login names, provision those privately through the local operator. Recovery has no Auth-admin access. Verify identity and project selection with the isolated browser login after the readiness and health checks pass.
 
