@@ -46,7 +46,7 @@ Stop on error. Check the approved destination for the exact randomly named ciphe
 
 ## Isolated restore
 
-After approval to handle the copied data and use the recovery key:
+After approval to handle the copied data and use the recovery key, verify that the Docker Desktop VM and its volume storage also reside on approved encrypted, unsynchronized storage. PostgreSQL writes restored plaintext inside the isolated database volume during the rehearsal. If that storage cannot be verified, stop before restoring actual data.
 
 ~~~powershell
 $hash = '<archive-sha256-from-private-manifest>'
