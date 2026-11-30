@@ -38,6 +38,51 @@ jobs:
       - name: Test public image audit
         run: python3 .github/scripts/test-audit-image.py
 
+      - name: Identify flagged file in pinned base without printing contents
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          base=$(awk '/^FROM .* AS node-base$/ {print $2}' Dockerfile)
+          archive=$(mktemp "$RUNNER_TEMP/unitrack-base.XXXXXXXX")
+          trap 'rm -f -- "$archive"' EXIT
+          docker pull --platform linux/amd64 "$base"
+          docker image save --output "$archive" "$base"
+          path=$(python3 - "$archive" <<'PY'
+          import hashlib
+          import json
+          import re
+          import subprocess
+          import sys
+          import tarfile
+
+          with tarfile.open(sys.argv[1]) as archive:
+              record, = json.load(archive.extractfile("manifest.json"))
+              with tarfile.open(fileobj=archive.extractfile(record["Layers"][0]), mode="r|*") as layer:
+                  for member in layer:
+                      if hashlib.sha256(member.name.encode()).hexdigest()[:16] != "966694335939bd03":
+                          continue
+                      path = "/" + member.name.removeprefix("./").lstrip("/")
+                      if not re.fullmatch(r"/[A-Za-z0-9_./+@-]{1,230}", path):
+                          sys.exit("Flagged base path requires private inspection.")
+                      content = layer.extractfile(member).read()
+                      blocks = re.findall(rb"-----BEGIN ([A-Z ]*PRIVATE KEY)-----[\s\S]*?-----END \1-----", content)
+                      print(f"Base file SHA-256: {hashlib.sha256(content).hexdigest()}; complete key blocks: {len(blocks)}", file=sys.stderr)
+                      check = subprocess.run(
+                          ["openssl", "pkey", "-noout", "-check", "-passin", "pass:"],
+                          input=content, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                          check=False, timeout=15,
+                      )
+                      print(f"OpenSSL parsed a private key: {check.returncode == 0}", file=sys.stderr)
+                      print(path)
+                      break
+                  else:
+                      sys.exit("Fingerprint does not occur in the pinned base's first layer.")
+          PY
+          )
+          printf 'Flagged public base path: %s\n' "$path"
+          docker run --rm --network none --entrypoint dpkg-query "$base" -S "$path" ||
+            printf '%s\n' 'No Debian package claimed the file.'
+
       - name: Build shared packages
         run: npm run build:packages
 
