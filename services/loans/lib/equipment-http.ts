@@ -87,11 +87,7 @@ export function equipmentHttp(identity: UserIdentity): ReturnEquipmentPort & {
   return {
     getItem: (id, labId) => getItem(identity, id, labId),
     changeStatus: input => changeStatus(identity, input),
-    async getComponents(itemId) {
-      const rows = await call(identity, "/items/" + encodeURIComponent(itemId) + "/components");
-      if (!Array.isArray(rows) || !rows.every(isEquipmentComponentSnapshot)) throw uncertain();
-      return rows.map(row => ({ id: row.id, name: row.component_name }));
-    },
+    async getComponents() { throw new Error("Components are aggregated by the gateway."); },
     async getReservationItem(id) {
       try {
         const data = await call(identity, "/items/" + encodeURIComponent(id));
@@ -132,6 +128,17 @@ export function handoverEquipmentHttp(identity: UserIdentity): HandoverEquipment
         && typeof (row as unknown as Record<string, unknown>).is_required === "boolean")) throw uncertain();
       return (data as { id: string; component_name: string; is_active: boolean; is_required: boolean }[])
         .map(row => ({ id: row.id.toLowerCase(), name: row.component_name, isActive: row.is_active, isRequired: row.is_required }));
+    },
+  };
+}
+
+export function inspectionEquipmentHttp(identity: UserIdentity): ReturnEquipmentPort {
+  return {
+    ...equipmentHttp(identity),
+    async getComponents(itemId) {
+      const rows = await call(identity, "/items/" + encodeURIComponent(itemId) + "/components");
+      if (!Array.isArray(rows) || !rows.every(isEquipmentComponentSnapshot)) throw uncertain();
+      return rows.map(row => ({ id: row.id, name: row.component_name }));
     },
   };
 }

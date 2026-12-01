@@ -1,7 +1,7 @@
 import { isProfileId } from "@unitrack/contracts";
 import { requireUser } from "../../../lib/authorization";
 import { LoansError, loansFailure } from "../../../lib/errors";
-import { equipmentHttp } from "../../../lib/equipment-http";
+import { inspectionEquipmentHttp } from "../../../lib/equipment-http";
 import { inspection, resolveInspection } from "../../../lib/returns/resolve-inspection";
 
 type Context = { params: Promise<{ loanId: string }> };
@@ -16,7 +16,7 @@ async function authorize(request: Request, context: Context) {
 export async function GET(request: Request, context: Context) {
   try {
     const { actor, loanId } = await authorize(request, context);
-    const equipment = equipmentHttp(actor);
+    const equipment = inspectionEquipmentHttp(actor);
     const { item, conditions, inspectionConditions } = await inspection(loanId, actor, equipment);
     const components = conditions.length ? await equipment.getComponents(item.id, actor.lab_id) : [];
     return Response.json({ item, conditions: [...conditions, ...inspectionConditions], components }, { headers: { "Cache-Control": "private, no-store" } });
@@ -27,6 +27,6 @@ export async function POST(request: Request, context: Context) {
   try {
     const { actor, loanId } = await authorize(request, context);
     const body = await request.json().catch(() => null);
-    return Response.json(await resolveInspection(loanId, actor, equipmentHttp(actor), body));
+    return Response.json(await resolveInspection(loanId, actor, inspectionEquipmentHttp(actor), body));
   } catch (error) { return loansFailure(error); }
 }
