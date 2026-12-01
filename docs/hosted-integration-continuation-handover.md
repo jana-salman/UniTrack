@@ -146,13 +146,13 @@ On 1 December, the operator completed the authorized same-day reservation-to-ret
 
 A focused read-only database check verified one fulfilled reservation linked to one closed, on-time loan, with matching equipment, borrower, and lab. It found one pickup condition record and one return condition record. The recorded return condition and current item condition were both `good`. The history entries linked to the exact handover and return operations showed `available` → `checked_out` → `available` in order.
 
-Four original account owners still need to sign in privately and confirm their role dashboards. Physical camera scanning remains untested. Historical identity verification remains partial.
+Four original account owners still need to sign in privately and confirm their role dashboards. Manual UUID identification passed, and physical camera scanning remains untested. All six current account/profile mappings were preserved. Historical identity verification against the original baseline remains partial. Port 4300 was left untouched, and the local fallback was absent from the tested Minikube profile.
 
 Add the sanitized acceptance outcome to PR #41, obtain review of the final diff and required checks, and request owner approval before marking the draft ready or merging.
 
 - Recovery: protective configuration verified, approved archive authenticated and restored, app data/schema/roles and the six original identities recoverable within the agreed scope, managed limitations accepted.
 - Database: all 31 signatures and five final Loans flags, 11 intended RLS tables, protected reservation resources, expected effective grants and cross-service denials, legacy data and original identities preserved.
-- Infrastructure: four Ready Deployments with exact image IDs, successful health and readiness probes, no unexplained restarts, functioning internal Services and actual scoped Pod database connections. Hosted on localhost:4301; local fallback still functions on localhost:4300.
+- Infrastructure: four Ready Deployments with exact image IDs, successful health and readiness probes, no unexplained restarts, functioning internal Services and actual scoped Pod database connections. Hosted on `localhost:4301`. Port 4300 was left untouched, and the local fallback was absent from the tested Minikube profile.
 - Account-owner tests after authorization: original sign-in, UUID and email/profile correspondence, role and lab-specific dashboards, refresh, logout, unauthorized route/API and cross-lab denials. Account owners enter passwords privately.
 - Authorized reads: existing equipment/categories/kits and reservations/loans displayed correctly. Hosted write tests require named test records, accounts and cleanup/retention agreement. Verify availability, reservation and overlap protection, Lab Assistant handover, return, equipment status/condition history, manager updates, and refusal of unauthorized operations. Preserve original records.
 
