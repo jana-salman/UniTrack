@@ -17,9 +17,9 @@ export async function GET(request: Request, context: Context) {
   try {
     const { actor, loanId } = await authorize(request, context);
     const equipment = equipmentHttp(actor);
-    const { item, conditions } = await inspection(loanId, actor, equipment);
-    const components = conditions.some(row => row.kitComponentId) ? await equipment.getComponents(item.id, actor.lab_id) : [];
-    return Response.json({ item, conditions, components }, { headers: { "Cache-Control": "private, no-store" } });
+    const { item, conditions, inspectionConditions } = await inspection(loanId, actor, equipment);
+    const components = conditions.length ? await equipment.getComponents(item.id, actor.lab_id) : [];
+    return Response.json({ item, conditions: [...conditions, ...inspectionConditions], components }, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) { return loansFailure(error); }
 }
 

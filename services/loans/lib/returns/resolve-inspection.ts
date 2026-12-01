@@ -27,7 +27,13 @@ export async function inspection(loanId: string, actor: UserIdentity, equipment:
     getReturnHistory(loanId, loan.item_id, actor.lab_id, loan.returned_at, loan.due_date),
   ]);
   if (!item) throw new LoansError(404, "equipment_missing", "Equipment item not found.");
-  return { loan, item, conditions: history.conditions };
+  const recorded = await getDatabasePool().query<{ id: string; kit_component_id: string; notes: string | null; recorded_at: Date }>(
+    "select id, kit_component_id, notes, recorded_at from public.condition_records where loan_id = $1 and item_id = $2 and lab_id = $3 and phase = 'inspection' and condition_status = 'missing' order by recorded_at, id",
+    [loanId, item.id, actor.lab_id],
+  );
+  return { loan, item, conditions: history.conditions, inspectionConditions: recorded.rows.map(row => ({
+    id: row.id, kitComponentId: row.kit_component_id, conditionStatus: "missing" as const, notes: row.notes, recordedAt: row.recorded_at.toISOString(),
+  })) };
 }
 
 async function hasInspectionPickup(loan: ReturnLoan, client: PoolClient) {
@@ -41,24 +47,17 @@ async function hasInspectionPickup(loan: ReturnLoan, client: PoolClient) {
 }
 
 export async function resolveInspection(loanId: string, actor: UserIdentity, equipment: ReturnEquipmentPort, body: unknown) {
-  const { outcome, note, recovered } = (body ?? {}) as Record<string, unknown>;
+  const { outcome, note, recovered, missingComponentIds = [] } = (body ?? {}) as Record<string, unknown>;
   if (typeof outcome !== "string" || !Object.hasOwn(statuses, outcome) || typeof note !== "string" ||
       !note.trim() || note.length > 1000 || !Array.isArray(recovered) ||
-      recovered.length > 100 || !recovered.every(value => typeof value === "string" && isProfileId(value))) {
+      recovered.length > 100 || !recovered.every(value => typeof value === "string" && isProfileId(value)) ||
+      !Array.isArray(missingComponentIds) || missingComponentIds.length > 100 ||
+      !missingComponentIds.every(value => typeof value === "string" && isProfileId(value)) ||
+      (outcome !== "missing" && missingComponentIds.length > 0)) {
     throw new LoansError(400, "invalid_return", "Select an outcome and provide a note of up to 1,000 characters.");
   }
   const { loan, item, conditions } = await inspection(loanId, actor, equipment);
   if (item.status !== "inspection_required" || !conditions.length) throw conflict("This return is not eligible for inspection.");
-  const missing = conditions.filter(row => row.conditionStatus === "missing");
-  const missingIds = new Set(missing.flatMap(row => row.kitComponentId ? [row.kitComponentId] : []));
-  if (outcome === "missing" && !missingIds.size) throw conflict("This return has no recorded missing kit component.");
-  const recoveredIds = new Set<string>(recovered.map(value => value.toLowerCase()));
-  if ([...recoveredIds].some(id => !missingIds.has(id)) || (outcome !== "clear" && recoveredIds.size > 0)) {
-    throw new LoansError(400, "invalid_return", "Recovered components must match this return's missing kit components.");
-  }
-  if (outcome === "clear" && (missing.some(row => !row.kitComponentId) || recoveredIds.size !== missingIds.size)) {
-    throw conflict("Account for every missing component before making this item available.");
-  }
   const client = await getDatabasePool().connect();
   let broken = false;
   try {
@@ -73,7 +72,29 @@ export async function resolveInspection(loanId: string, actor: UserIdentity, equ
     if (outcome === "clear" && await hasInspectionPickup(loan, client)) {
       throw conflict("An active pickup window prevents making this item available.");
     }
+    const recorded = await client.query<{ kit_component_id: string }>(
+      "select kit_component_id from public.condition_records where loan_id = $1 and item_id = $2 and lab_id = $3 and phase = 'inspection' and condition_status = 'missing'",
+      [loanId, item.id, actor.lab_id],
+    );
+    const missing = [...conditions, ...recorded.rows.map(row => ({ conditionStatus: "missing", kitComponentId: row.kit_component_id }))].filter(row => row.conditionStatus === "missing");
+    const missingIds = new Set(missing.flatMap(row => row.kitComponentId ? [row.kitComponentId] : []));
+    if (outcome === "missing" && !missingIds.size && !missingComponentIds.length) throw conflict("This return has no recorded missing kit component.");
+    const recoveredIds = new Set<string>(recovered.map(value => value.toLowerCase()));
+    if ([...recoveredIds].some(id => !missingIds.has(id)) || (outcome !== "clear" && recoveredIds.size > 0)) {
+      throw new LoansError(400, "invalid_return", "Recovered components must match this return's missing kit components.");
+    }
+    if (outcome === "clear" && (missing.some(row => !row.kitComponentId) || recoveredIds.size !== missingIds.size)) {
+      throw conflict("Account for every missing component before making this item available.");
+    }
+    const selected = [...new Set<string>(missingComponentIds.map(value => value.toLowerCase()))].sort();
+    if (selected.length) {
+      const components = await equipment.getComponents(item.id, actor.lab_id);
+      if (selected.some(id => !components.some(component => component.id === id))) {
+        throw new LoansError(400, "invalid_return", "Select components belonging to this kit.");
+      }
+    }
     const missingKey = "inspection:" + loanId + ":missing";
+    const discoveredKey = "inspection:" + loanId + ":discovered";
     const status = statuses[outcome as keyof typeof statuses];
     const change = {
       itemId: item.id,
@@ -81,15 +102,27 @@ export async function resolveInspection(loanId: string, actor: UserIdentity, equ
       changedBy: actor.sub,
       status,
       expectedStatus: ["inspection_required" as const],
-      idempotencyKey: outcome === "missing" ? missingKey : "inspection:" + loanId + ":resolved",
+      idempotencyKey: outcome === "missing" ? (selected.length ? discoveredKey : missingKey) : "inspection:" + loanId + ":resolved",
       reason: "Inspection " + outcome + " for return " + loanId + ": " + note.trim() +
+        (selected.length ? " | Missing components: " + selected.join(", ") : "") +
         (recoveredIds.size ? " | Recovered components: " + [...recoveredIds].sort().join(", ") : ""),
     };
     try {
       await equipment.changeStatus({ ...change, expectedOperationKey: owner });
     } catch (error) {
-      if (outcome === "missing" || !(error instanceof LoansError) || error.code !== "equipment_rejected" || error.status !== 409) throw error;
-      await equipment.changeStatus({ ...change, expectedOperationKey: missingKey });
+      if (!(error instanceof LoansError) || error.code !== "equipment_rejected" || error.status !== 409) throw error;
+      if (outcome === "missing" && !selected.length) throw error;
+      // A discovery receipt without committed condition rows must be retried
+      // with the same input before any resolution can consume that receipt.
+      const previousOwner = outcome !== "missing" && recorded.rows.length ? discoveredKey : missingKey;
+      await equipment.changeStatus({ ...change, expectedOperationKey: previousOwner });
+    }
+    // Insert after the Equipment transaction releases its row lock.
+    for (const id of selected.filter(id => !missingIds.has(id))) {
+      await client.query(
+        "insert into public.condition_records (loan_id, item_id, lab_id, kit_component_id, phase, condition_status, notes, recorded_by) values ($1, $2, $3, $4, 'inspection', 'missing', $5, $6)",
+        [loanId, item.id, actor.lab_id, id, note.trim(), actor.sub],
+      );
     }
     await client.query("COMMIT");
     return { status };
