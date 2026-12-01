@@ -48,8 +48,8 @@ export { isConditionStatus, isReturnDetails, isReturnOutcome, isReturnHistory, i
 export type { RecordedReturnCondition, ReturnHistory, ReturnProblemCondition, OwnReturnProblem, StudentReturnProblem } from "./returns.js";
 export type { ConditionStatus, ReturnLoan, ReturnLoanWire, ReturnDetails, PickupCondition, ReturnConditionInput, ConfirmReturnInput, ReturnOutcome } from "./returns.js";
 
-export { isLoanDueDate, isReservation, isReservationRecord, isStudentReservation, LOANS_ERROR_CONTRACT } from "./loans.js";
-export type { LoanDueDate, Reservation, ReservationRecord, ReservationStatus, StudentReservation } from "./loans.js";
+export { isLoanDueDate, isOwnLoanRecord, isReservation, isReservationRecord, isStudentLoan, isStudentReservation, LOANS_ERROR_CONTRACT } from "./loans.js";
+export type { LoanDueDate, OwnLoanRecord, Reservation, ReservationRecord, ReservationStatus, StudentLoan, StudentLoanStatus, StudentReservation } from "./loans.js";
 
 export {
   HANDOVER_CONDITION_LABELS,

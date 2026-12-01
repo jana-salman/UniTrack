@@ -3,6 +3,26 @@ export interface LoanDueDate {
   dueDate: string;
 }
 
+export type StudentLoanStatus = "active" | "overdue" | "returned" | "returned_late";
+
+interface LoanSummary {
+  id: string;
+  item_id: string;
+  borrowed_at: string;
+  due_date: string;
+  returned_at: string | null;
+  status: StudentLoanStatus;
+}
+
+export interface OwnLoanRecord extends LoanSummary {
+  borrower_id: string;
+  lab_id: number;
+}
+
+export interface StudentLoan extends LoanSummary {
+  itemName: string | null;
+}
+
 const RESERVATION_STATUSES = ["pending", "confirmed", "cancelled", "fulfilled", "expired"] as const;
 export type ReservationStatus = typeof RESERVATION_STATUSES[number];
 
@@ -28,6 +48,32 @@ export interface StudentReservation extends ReservationSummary {
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function isTimestamp(value: unknown): value is string {
+  return typeof value === "string" && Number.isFinite(Date.parse(value));
+}
+
+function isLoanSummary(value: unknown): value is LoanSummary & Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  return typeof row.id === "string" && UUID.test(row.id)
+    && typeof row.item_id === "string" && UUID.test(row.item_id)
+    && isTimestamp(row.borrowed_at) && isTimestamp(row.due_date)
+    && (row.returned_at === null
+      ? row.status === "active" || row.status === "overdue"
+      : isTimestamp(row.returned_at) && (row.status === "returned" || row.status === "returned_late"));
+}
+
+export function isOwnLoanRecord(value: unknown): value is OwnLoanRecord {
+  return isLoanSummary(value)
+    && typeof value.borrower_id === "string" && UUID.test(value.borrower_id)
+    && typeof value.lab_id === "number" && Number.isSafeInteger(value.lab_id) && value.lab_id > 0;
+}
+
+export function isStudentLoan(value: unknown): value is StudentLoan {
+  return isLoanSummary(value) && (typeof value.itemName === "string" || value.itemName === null);
+}
+
 function isReservationSummary(value: unknown): value is ReservationSummary & Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const row = value as Record<string, unknown>;
