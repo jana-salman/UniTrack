@@ -36,7 +36,14 @@ const management: WorkspaceLink[] = [
 
 export function workspaceLinks(role: ProfileRole): WorkspaceLink[] {
   const links = [dashboard, catalogue];
-  if (role !== "student") {
+  if (role === "student") {
+    links.push({
+      href: "/my-reservations-and-loans",
+      label: "My Reservations and Loans",
+      icon: "equipment",
+      description: "View your reservations, current loans and loan history.",
+    });
+  } else {
     links.push(lookup, {
       href: "/scan",
       label: "Scan",
