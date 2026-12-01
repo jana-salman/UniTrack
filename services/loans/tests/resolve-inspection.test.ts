@@ -8,7 +8,7 @@ import { LoansError } from "../lib/errors";
 
 const { query } = vi.hoisted(() => ({ query: vi.fn() }));
 vi.mock("server-only", () => ({}));
-vi.mock("../lib/db", () => ({ getDatabasePool: () => ({ query }) }));
+vi.mock("../lib/db", () => ({ getDatabasePool: () => ({ connect: async () => ({ query, release: vi.fn() }) }) }));
 vi.mock("../lib/returns/queries", () => ({ getReturnDetails: vi.fn(), hasActivePickup: vi.fn() }));
 vi.mock("../lib/returns/history", () => ({ getReturnHistory: vi.fn() }));
 
@@ -31,7 +31,7 @@ beforeEach(() => {
   });
   vi.mocked(getReturnHistory).mockResolvedValue({ conditions: [condition], returnedAt: now.toISOString(), isLate: false });
   vi.mocked(hasActivePickup).mockResolvedValue(false);
-  query.mockResolvedValue({ rows: [{ owner, active: false }] });
+  query.mockImplementation(async (sql: string) => sql.startsWith("select case") ? { rows: [{ owner, active: false }] } : { rows: [] });
   getItem.mockResolvedValue(item);
   changeStatus.mockResolvedValue({ changed: true });
 });
@@ -72,6 +72,8 @@ describe("return inspection", () => {
   });
 
   it("preserves active custody and pickup windows", async () => {
+    query.mockImplementationOnce(async () => ({ rows: [] }));
+    query.mockImplementationOnce(async () => ({ rows: [] }));
     query.mockResolvedValueOnce({ rows: [{ owner, active: true }] });
     await expect(resolve("repair")).rejects.toMatchObject({ status: 409 });
     vi.mocked(hasActivePickup).mockResolvedValueOnce(true);

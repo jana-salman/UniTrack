@@ -47,33 +47,44 @@ export async function resolveInspection(loanId: string, actor: UserIdentity, equ
   if (outcome === "clear" && (missing.some(row => !row.kitComponentId) || recoveredIds.size !== missingIds.size)) {
     throw conflict("Account for every missing component before making this item available.");
   }
-  const pool = getDatabasePool();
-  const evidence = await pool.query<{ owner: string | null; active: boolean }>(
-    "select case when return_operation->>'state' = 'completed' and return_operation #>> '{result,status}' = 'inspection_required' then (return_operation->>'key') || ':' || (return_operation->>'attempt') || ':apply' end as owner, exists (select 1 from public.loans active where active.item_id = l.item_id and active.lab_id = l.lab_id and active.returned_at is null) as active from public.loans l where l.id = $1 and l.lab_id = $2",
-    [loanId, actor.lab_id],
-  );
-  const { owner, active } = evidence.rows[0] ?? {};
-  if (!owner || active) throw conflict("The completed return could not be verified as eligible for inspection.");
-  if (outcome === "clear" && await hasActivePickup(loan, new Date(), pool)) {
-    throw conflict("An active pickup window prevents making this item available.");
-  }
-  const missingKey = "inspection:" + loanId + ":missing";
-  const status = statuses[outcome as keyof typeof statuses];
-  const change = {
-    itemId: item.id,
-    labId: actor.lab_id,
-    changedBy: actor.sub,
-    status,
-    expectedStatus: ["inspection_required" as const],
-    idempotencyKey: outcome === "missing" ? missingKey : "inspection:" + loanId + ":resolved",
-    reason: "Inspection " + outcome + " for return " + loanId + ": " + note.trim() +
-      (recoveredIds.size ? " | Recovered components: " + [...recoveredIds].sort().join(", ") : ""),
-  };
+  const client = await getDatabasePool().connect();
+  let broken = false;
   try {
-    await equipment.changeStatus({ ...change, expectedOperationKey: owner });
+    await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+    await client.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", ["loans:item:" + item.id.toLowerCase()]);
+    const evidence = await client.query<{ owner: string | null; active: boolean }>(
+      "select case when return_operation->>'state' = 'completed' and return_operation #>> '{result,status}' = 'inspection_required' then (return_operation->>'key') || ':' || (return_operation->>'attempt') || ':apply' end as owner, exists (select 1 from public.loans active where active.item_id = l.item_id and active.lab_id = l.lab_id and active.returned_at is null) as active from public.loans l where l.id = $1 and l.lab_id = $2",
+      [loanId, actor.lab_id],
+    );
+    const { owner, active } = evidence.rows[0] ?? {};
+    if (!owner || active) throw conflict("The completed return could not be verified as eligible for inspection.");
+    if (outcome === "clear" && await hasActivePickup(loan, new Date(), client)) {
+      throw conflict("An active pickup window prevents making this item available.");
+    }
+    const missingKey = "inspection:" + loanId + ":missing";
+    const status = statuses[outcome as keyof typeof statuses];
+    const change = {
+      itemId: item.id,
+      labId: actor.lab_id,
+      changedBy: actor.sub,
+      status,
+      expectedStatus: ["inspection_required" as const],
+      idempotencyKey: outcome === "missing" ? missingKey : "inspection:" + loanId + ":resolved",
+      reason: "Inspection " + outcome + " for return " + loanId + ": " + note.trim() +
+        (recoveredIds.size ? " | Recovered components: " + [...recoveredIds].sort().join(", ") : ""),
+    };
+    try {
+      await equipment.changeStatus({ ...change, expectedOperationKey: owner });
+    } catch (error) {
+      if (outcome === "missing" || !(error instanceof LoansError) || error.code !== "equipment_rejected" || error.status !== 409) throw error;
+      await equipment.changeStatus({ ...change, expectedOperationKey: missingKey });
+    }
+    await client.query("COMMIT");
+    return { status };
   } catch (error) {
-    if (outcome === "missing" || !(error instanceof LoansError) || error.code !== "equipment_rejected" || error.status !== 409) throw error;
-    await equipment.changeStatus({ ...change, expectedOperationKey: missingKey });
+    try { await client.query("ROLLBACK"); } catch { broken = true; }
+    throw error;
+  } finally {
+    client.release(broken);
   }
-  return { status };
 }
