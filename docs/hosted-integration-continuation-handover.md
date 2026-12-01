@@ -133,18 +133,20 @@ Use the commands in the recovery guide for any real export only after all owner 
 
 ### Hosted browser acceptance on 1 December 2026
 
-The operator reported the following manual checks passed at `http://localhost:4301`. The database write pause remained active, and the checks made no application record changes.
+The operator reported the following manual checks passed at `http://localhost:4301` while the database write pause was active. These checks made no application record changes.
 
 - Lab Assistant sign-in opened the correct dashboard. The equipment catalogue showed existing records, availability, and condition statuses. Name search, category filtering, asset-code lookup, and replacement QR label display passed.
 - Manual UUID identification and reservation/loan matching passed.
 - Sign-out and fresh sign-in with an original Student account opened the correct dashboard. Existing reservations and historical return-problem records were visible, and the session persisted after refreshing.
 - Unauthenticated dashboard access redirected to the login page. Student access to the staff-only `/scan` page returned Access Denied.
 
-Before final sign-off, have the remaining four account owners sign in privately and confirm their role dashboards. Historical identity verification remains partial.
+With demo writes authorized, the operator confirmed a Student reservation for Digital Multimeter 1 (`DEMO-ELEC-008`) on 2–3 December 2026. A second attempt for the same item and dates was rejected as an overlap. A read-only check found exactly one matching reservation in `confirmed` status. The multimeter reservation was left unchanged during the subsequent demo.
 
-The operator confirmed a Student reservation for Digital Multimeter 1 (`DEMO-ELEC-008`) on 2–3 December 2026 and verified that a second reservation for the same item and dates was rejected as an overlap. A read-only database check found exactly one matching reservation, in `confirmed` status. The test reservation is preserved pending owner approval for staff handover, return, and record retention. After approval, complete that workflow and verify the resulting reservation, equipment, and condition history.
+On 1 December, the operator completed the authorized same-day reservation-to-return workflow for FPGA Development Board 1 (`DEMO-ELEC-001`). The reservation was confirmed, manual UUID identification matched it, and pickup eligibility passed. Staff handover changed the item to Borrowed, the active loan was retrieved, and the on-time return changed the item back to Available. The owner approved retaining the demo evidence.
 
-A read-only check on 1 December found no demo reservation eligible for pickup at the time of the check. The confirmed multimeter reservation is the candidate once its December 2 pickup window opens. Camera scanning and the hosted handover and return are pending.
+A focused read-only database check verified one fulfilled reservation linked to one closed, on-time loan, with matching equipment, borrower, and lab. It found one pickup condition record and one return condition record. The recorded return condition and current item condition were both `good`. The history entries linked to the exact handover and return operations showed `available` → `checked_out` → `available` in order.
+
+Four original account owners still need to sign in privately and confirm their role dashboards. Physical camera scanning remains untested. Historical identity verification remains partial.
 
 Add the sanitized acceptance outcome to PR #41, obtain review of the final diff and required checks, and request owner approval before marking the draft ready or merging.
 
