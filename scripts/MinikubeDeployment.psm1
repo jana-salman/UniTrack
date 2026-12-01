@@ -145,11 +145,17 @@ function Assert-RegistryRelease($Release) {
 }
 
 function Assert-Target {
+    param([switch]$AllowMissingNamespace)
+
     if ((Invoke-Tool kubectl @('config', 'current-context') 'Read current Kubernetes context') -cne 'minikube') {
         throw 'Select the minikube Kubernetes context before running this script.'
     }
-    $ns = Invoke-Kube @('get', 'namespace', $Namespace, '-o', 'json') 'Read target namespace' | ConvertFrom-Json
-    if ($ns.metadata.name -cne $Namespace -or $ns.status.phase -cne 'Active') {
+    $namespaceArguments = @('get', 'namespace', $Namespace, '-o', 'json')
+    if ($AllowMissingNamespace) { $namespaceArguments += '--ignore-not-found' }
+    $namespaceJson = Invoke-Kube $namespaceArguments 'Read target namespace'
+    $ns = if ($namespaceJson) { $namespaceJson | ConvertFrom-Json }
+    if (($ns -or -not $AllowMissingNamespace) -and
+        ($ns.metadata.name -cne $Namespace -or $ns.status.phase -cne 'Active')) {
         throw "Expected an active $Namespace namespace."
     }
     $nodes = Invoke-Kube @('get', 'nodes', '-o', 'json') 'Read Minikube node' | ConvertFrom-Json

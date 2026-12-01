@@ -158,6 +158,8 @@ Use an independently generated high-entropy JWT secret (at least 32 bytes) share
 
 ## Dry run, prepare, and deploy
 
+For teammate startup and shutdown, use the [hosted startup guide](hosted-startup.md). The manual workflow below remains available for troubleshooting and review.
+
 Offline checks can run without hosted access:
 
 ```powershell
