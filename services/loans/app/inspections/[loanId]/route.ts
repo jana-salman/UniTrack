@@ -1,0 +1,30 @@
+import { isProfileId } from "@unitrack/contracts";
+import { requireUser } from "../../../lib/authorization";
+import { LoansError, loansFailure } from "../../../lib/errors";
+import { equipmentHttp } from "../../../lib/equipment-http";
+import { inspection, resolveInspection } from "../../../lib/returns/resolve-inspection";
+
+type Context = { params: Promise<{ loanId: string }> };
+
+async function authorize(request: Request, context: Context) {
+  const actor = await requireUser(request, ["lab_assistant"]);
+  const { loanId } = await context.params;
+  if (!isProfileId(loanId)) throw new LoansError(400, "invalid_loan", "Invalid loan ID.");
+  return { actor, loanId: loanId.toLowerCase() };
+}
+
+export async function GET(request: Request, context: Context) {
+  try {
+    const { actor, loanId } = await authorize(request, context);
+    const { item, conditions } = await inspection(loanId, actor, equipmentHttp(actor));
+    return Response.json({ item, conditions }, { headers: { "Cache-Control": "private, no-store" } });
+  } catch (error) { return loansFailure(error); }
+}
+
+export async function POST(request: Request, context: Context) {
+  try {
+    const { actor, loanId } = await authorize(request, context);
+    const body = await request.json().catch(() => null);
+    return Response.json(await resolveInspection(loanId, actor, equipmentHttp(actor), body));
+  } catch (error) { return loansFailure(error); }
+}

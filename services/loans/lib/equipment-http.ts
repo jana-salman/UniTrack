@@ -69,8 +69,7 @@ async function getItem(identity: UserIdentity, id: string, labId: number): Promi
   try {
     const data = await call(identity, "/items/" + encodeURIComponent(id));
     if (!isEquipmentItemSnapshot(data) || data.id !== id || data.lab_id !== labId) throw uncertain();
-    // Names are aggregated in web, never needed by the Saga.
-    return { id, name: "", labId, status: data.status } as ReturnEquipmentItem;
+    return { id, name: data.name, labId, status: data.status } as ReturnEquipmentItem;
   } catch (error) { if (error instanceof LoansError && error.status === 404) return null; throw error; }
 }
 
