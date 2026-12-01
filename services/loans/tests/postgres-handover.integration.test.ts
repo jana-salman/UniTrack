@@ -25,6 +25,7 @@ import { checklistVersionOf, confirmHandover, recoverHandover } from "../lib/han
 import { borrowerIneligible, borrowerUnavailable, borrowerUnverified, type BorrowerPort } from "../lib/users-http";
 import { getHandoverDetails } from "../lib/handover/queries";
 import { LoansError } from "../lib/errors";
+import { inspection, resolveInspection } from "../lib/returns/resolve-inspection";
 import { confirmReturn } from "../lib/returns/service";
 
 const expectedDatabaseUrl = "postgresql://unitrack_local_test:local_test_only@127.0.0.1:55433/unitrack_test";
@@ -35,8 +36,8 @@ const id = (suffix: string) => "00000000-0000-4000-8000-" + suffix.padStart(12, 
 const labId = 7201;
 const assistantId = id("901"), borrowerId = id("902"), inactiveBorrowerId = id("903"), otherAssistantId = id("904"), otherLabStudentId = id("905");
 const otherLabId = 7202;
-const items = { commitFault: id("937"), fulfilRevoke: id("938"), noGrant: id("939"), itemLock: id("955"), cancelContract: id("956"), tc31: id("911"), tc34: id("912"), tc35: id("913"), tc37: id("914"), outage: id("915"), laterChange: id("916"), laterAba: id("918"), overlap: id("917"), finalCancel: id("931"), finalOverlap: id("932"), inactive: id("933"), interrupted: id("934"), componentChange: id("935"), availableRace: id("936"), nonStudent: id("951"), otherLab: id("952"), dateEdit: id("953"), noIdCheck: id("954") };
-const reservations = { commitFault: id("947"), fulfilRevoke: id("948"), noGrant: id("967"), itemLock: id("965"), cancelContract: id("966"), tc31: id("921"), tc34: id("922"), tc35: id("923"), tc37: id("924"), outage: id("925"), laterChange: id("926"), laterAba: id("929"), overlap: id("927"), finalCancel: id("941"), finalOverlap: id("942"), inactive: id("943"), interrupted: id("944"), componentChange: id("945"), availableRace: id("946"), nonStudent: id("961"), otherLab: id("962"), dateEdit: id("963"), noIdCheck: id("964") };
+const items = { inspectionRace: id("970"), inspectionRollback: id("971"), inspectionRecovery: id("972"), commitFault: id("937"), fulfilRevoke: id("938"), noGrant: id("939"), itemLock: id("955"), cancelContract: id("956"), tc31: id("911"), tc34: id("912"), tc35: id("913"), tc37: id("914"), outage: id("915"), laterChange: id("916"), laterAba: id("918"), overlap: id("917"), finalCancel: id("931"), finalOverlap: id("932"), inactive: id("933"), interrupted: id("934"), componentChange: id("935"), availableRace: id("936"), nonStudent: id("951"), otherLab: id("952"), dateEdit: id("953"), noIdCheck: id("954") };
+const reservations = { inspectionRace: id("980"), inspectionRollback: id("981"), inspectionRecovery: id("982"), commitFault: id("947"), fulfilRevoke: id("948"), noGrant: id("967"), itemLock: id("965"), cancelContract: id("966"), tc31: id("921"), tc34: id("922"), tc35: id("923"), tc37: id("924"), outage: id("925"), laterChange: id("926"), laterAba: id("929"), overlap: id("927"), finalCancel: id("941"), finalOverlap: id("942"), inactive: id("943"), interrupted: id("944"), componentChange: id("945"), availableRace: id("946"), nonStudent: id("961"), otherLab: id("962"), dateEdit: id("963"), noIdCheck: id("964") };
 /** Reservation borrower per case (default: the active same-lab student). */
 const borrowerFor: Partial<Record<keyof typeof reservations, string>> = { inactive: inactiveBorrowerId, nonStudent: otherAssistantId, otherLab: otherLabStudentId };
 const overlapSecondReservation = id("928");
@@ -201,6 +202,63 @@ localDescribe("C430PRJCT-40 handover on disposable PostgreSQL", () => {
   afterAll(async () => {
     database.pool = null;
     await Promise.all([admin?.end(), loansPool?.end(), equipmentPool?.end(), usersPool?.end()]);
+  });
+
+  async function damagedReturn(key: "inspectionRace" | "inspectionRollback" | "inspectionRecovery") {
+    const { loanId } = await submit(reservations[key], { studentConfirmed: true, acknowledgedMissing: [], conditions: kitChecklist(items[key]) });
+    await confirmReturn(loanId, { conditions: kitChecklist(items[key]).map(row => ({
+      kitComponentId: row.kitComponentId,
+      conditionStatus: row.kitComponentId === null ? "damaged" : "good",
+      notes: row.kitComponentId === null ? "Cracked case" : "",
+    })) }, actor, equipment);
+    expect(await itemStatus(items[key])).toBe("inspection_required");
+    return loanId;
+  }
+
+  it("inspection race allows only one conflicting decision and one immutable audit", async () => {
+    const loanId = await damagedReturn("inspectionRace");
+    const results = await Promise.allSettled(["clear", "repair"].map(outcome =>
+      resolveInspection(loanId, actor, equipment, { outcome, recovered: [], note: "Verified on bench" })));
+    const winner = results.find(result => result.status === "fulfilled");
+    expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1);
+    expect(results.find(result => result.status === "rejected")).toMatchObject({ reason: { status: 409 } });
+    const audit = await admin.query("select new_status, changed_by, changed_at, reason from public.equipment_status_history where request_key = $1", ["inspection:" + loanId + ":resolved"]);
+    expect(audit.rows).toEqual([{ new_status: winner?.value.status, changed_by: actor.sub, changed_at: expect.any(Date), reason: expect.stringContaining("Verified on bench") }]);
+    expect(await itemStatus(items.inspectionRace)).toBe(winner?.value.status);
+  });
+
+  it("rolls back the equipment change if the audit insert is denied", async () => {
+    const loanId = await damagedReturn("inspectionRollback");
+    await admin.query("revoke insert on public.equipment_status_history from unitrack_equipment_service");
+    try {
+      await expect(resolveInspection(loanId, actor, equipment, { outcome: "repair", recovered: [], note: "Repair needed" }))
+        .rejects.toMatchObject({ code: "42501" });
+    } finally {
+      await admin.query("grant insert on public.equipment_status_history to unitrack_equipment_service");
+    }
+    expect(await itemStatus(items.inspectionRollback)).toBe("inspection_required");
+    expect((await admin.query("select 1 from public.equipment_status_history where request_key = $1", ["inspection:" + loanId + ":resolved"])).rowCount).toBe(0);
+  });
+
+  it("persists a newly missing component and audits its recovery without changing custody", async () => {
+    const loanId = await damagedReturn("inspectionRecovery");
+    const component = componentIds(items.inspectionRecovery)[0];
+    const port = { ...equipment, getComponents: () => equipment.getKitComponents(items.inspectionRecovery, labId) };
+    const before = await loansFor(reservations.inspectionRecovery);
+    const pickup = await pickupFor(loanId);
+    const report = { outcome: "missing", recovered: [], missingComponentIds: [component], note: "Charger missing" };
+    await resolveInspection(loanId, actor, port, report);
+    await resolveInspection(loanId, actor, port, report);
+    const details = await inspection(loanId, actor, port);
+    expect(details.inspectionConditions).toEqual([expect.objectContaining({ kitComponentId: component, conditionStatus: "missing", notes: "Charger missing" })]);
+    expect(await itemStatus(items.inspectionRecovery)).toBe("inspection_required");
+    await expect(resolveInspection(loanId, actor, port, { outcome: "clear", recovered: [], note: "Checked" })).rejects.toMatchObject({ status: 409 });
+    await resolveInspection(loanId, actor, port, { outcome: "clear", recovered: [component], note: "Charger recovered" });
+    expect(await itemStatus(items.inspectionRecovery)).toBe("available");
+    expect(await loansFor(reservations.inspectionRecovery)).toEqual(before);
+    expect(await pickupFor(loanId)).toEqual(pickup);
+    const audit = await admin.query("select reason from public.equipment_status_history where request_key = $1", ["inspection:" + loanId + ":resolved"]);
+    expect(audit.rows).toEqual([{ reason: expect.stringContaining(component) }]);
   });
 
   it("TC-3.1: main item + five Good components + ID check + confirmation -> one loan, six pickup records, Borrowed; replay writes nothing", async () => {

@@ -14,16 +14,17 @@
   "dependencies": {
     "@supabase/ssr": "^0.12.7",
     "@supabase/supabase-js": "^2.118.0",
+    "@unitrack/contracts": "0.1.0",
+    "@unitrack/internal-auth": "0.1.0",
     "@zxing/browser": "^0.2.1",
     "next": "16.4.5",
     "react": "19.3.0",
     "react-dom": "19.3.0",
     "react-qr-code": "^2.2.0",
-    "server-only": "^0.0.1",
-    "@unitrack/contracts": "0.1.0",
-    "@unitrack/internal-auth": "0.1.0"
+    "server-only": "^0.0.1"
   },
   "devDependencies": {
+    "@tailwindcss/postcss": "4.3.4",
     "@tailwindcss/turbopack": "^4",
     "@types/node": "^20",
     "@types/react": "^19",

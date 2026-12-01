@@ -8,12 +8,6 @@ const nextConfig: NextConfig = {
   partialPrefetching: true,
   turbopack: {
     root: path.resolve(__dirname, "../.."),
-    rules: {
-      "*.css": {
-        loaders: ["@tailwindcss/turbopack"],
-        as: "*.css",
-      },
-    },
   },
 };
 

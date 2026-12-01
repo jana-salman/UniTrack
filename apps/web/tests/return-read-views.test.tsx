@@ -158,6 +158,15 @@ it("label failure preserves a student's recorded problem and displays a partial-
   expect(host.textContent).not.toContain("No missing items");
 });
 
+it("links the same-lab assistant to inspection only after the return completes", async () => {
+  const link = () => host.querySelector('a[href="/inspection/' + loanId + '"]');
+  await renderReturn();
+  expect(link()).toBeNull();
+  await finish("missing");
+  await act(async () => root.render(<ReturnDetails key="completed-inspection" loanId={loanId} />));
+  await waitForUi(() => expect(link()?.textContent).toBe("Review equipment inspection"));
+});
+
 it("student permission does not grant access to the assistant's full return history endpoint", async () => {
   await finish("missing"); fixture.asStudent();
   const response = await fetch("/api/returns/" + loanId);

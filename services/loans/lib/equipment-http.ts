@@ -77,8 +77,7 @@ async function getItem(identity: UserIdentity, id: string, labId: number): Promi
   try {
     const data = await call(identity, "/items/" + encodeURIComponent(id));
     if (!isEquipmentItemSnapshot(data) || data.id !== id || data.lab_id !== labId) throw uncertain();
-    // Names are aggregated in web, never needed by the Saga.
-    return { id, name: "", labId, status: data.status } as ReturnEquipmentItem;
+    return { id, name: data.name, labId, status: data.status } as ReturnEquipmentItem;
   } catch (error) { if (error instanceof LoansError && error.status === 404) return null; throw error; }
 }
 
@@ -139,4 +138,24 @@ export function handoverEquipmentHttp(identity: UserIdentity): HandoverEquipment
         .map(row => ({ id: row.id.toLowerCase(), name: row.component_name, isActive: row.is_active, isRequired: row.is_required }));
     },
   };
+}
+
+export function inspectionEquipmentHttp(identity: UserIdentity): ReturnEquipmentPort {
+  return {
+    ...equipmentHttp(identity),
+    async getComponents(itemId) {
+      const rows = await call(identity, "/items/" + encodeURIComponent(itemId) + "/components");
+      if (!Array.isArray(rows) || !rows.every(isEquipmentComponentSnapshot)) throw uncertain();
+      return rows.map(row => ({ id: row.id, name: row.component_name }));
+    },
+  };
+}
+
+export async function getInspectionCandidates(identity: UserIdentity, ids: string[]) {
+  const query = new URLSearchParams(ids.map(id => ["id", id]));
+  const payload = await call(identity, "/items/inspection-candidates?" + query);
+  if (!Array.isArray(payload)) throw uncertain();
+  return payload.filter((row): row is { id: string; name: string; owner: string } =>
+    row && typeof row.id === "string" && ids.includes(row.id) &&
+    typeof row.name === "string" && typeof row.owner === "string");
 }
