@@ -7,16 +7,19 @@ import { PageStatus } from "@/components/page-status";
 import { workspaceLinks } from "@/components/workspace-links";
 import MyReservations from "./my-reservations";
 import ReturnProblems from "./return-problems";
+import LabAssistantDashboard from "./lab-assistant-dashboard";
 
 export const instant = false;
 
 async function DashboardContent() {
   const profile = await requirePageProfile();
-  const links = workspaceLinks(profile.role).filter((link) => link.href !== "/dashboard");
+  const links = workspaceLinks(profile.role).filter((link) =>
+    link.href !== "/dashboard" && (profile.role !== "lab_assistant" || link.href !== "/scan"));
 
   return (
     <>
       <PageHeading title={`Welcome, ${profile.full_name}`} section="Dashboard" context={`Laboratory ${profile.lab_id}`} />
+      {profile.role === "lab_assistant" && <LabAssistantDashboard key={profile.id + ":" + profile.lab_id} />}
       <ul className="dashboard-links" aria-label="Workspace tasks">
         {links.map(({ href, icon, label, description }) => (
           <li key={href}>

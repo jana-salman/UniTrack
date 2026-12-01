@@ -82,3 +82,15 @@ export async function findProfileNames(ids: string[], labId: number): Promise<Pr
     return { id: row.id, full_name: row.full_name };
   });
 }
+
+export async function findStudentsByName(query: string, labId: number): Promise<ProfileName[]> {
+  const { rows } = await getDatabasePool().query<ProfileName>(
+    `SELECT id, full_name FROM public.profiles
+      WHERE lab_id = $1 AND role = 'student' AND is_active
+        AND strpos(lower(full_name), lower($2)) > 0
+      ORDER BY full_name, id
+      LIMIT 25`,
+    [labId, query],
+  );
+  return rows.map(({ id, full_name }) => ({ id, full_name }));
+}
