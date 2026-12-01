@@ -1,6 +1,6 @@
 import "server-only";
 import { createHash, randomUUID } from "node:crypto";
-import type { UserIdentity } from "@unitrack/contracts";
+import { loanReturnLockKey, type UserIdentity } from "@unitrack/contracts";
 import { getDatabasePool } from "../db";
 import { LoansError, uncertain } from "../errors";
 import type { ReturnEquipmentPort, EquipmentStatus, ReturnOutcome } from "./equipment-port";
@@ -66,7 +66,7 @@ export async function confirmReturn(loanId: string, raw: unknown, actor: UserIde
     if (saved.rows.length !== 1) throw uncertain();
   }
   try {
-    const lock = await client.query<{ locked: boolean }>("select pg_try_advisory_lock(hashtextextended($1, 0)) as locked", ["loans:return:" + loanId]);
+    const lock = await client.query<{ locked: boolean }>("select pg_try_advisory_lock(hashtextextended($1, 0)) as locked", [loanReturnLockKey(loanId)]);
     if (!lock.rows[0]?.locked) throw conflict("A return is already in progress. Retry the same information later.");
     locked = true;
     await begin();
@@ -154,7 +154,7 @@ export async function confirmReturn(loanId: string, raw: unknown, actor: UserIde
   } finally {
     if (!broken && transaction) await rollback();
     if (locked && !broken) {
-      try { await client.query("select pg_advisory_unlock(hashtextextended($1, 0))", ["loans:return:" + loanId]); }
+      try { await client.query("select pg_advisory_unlock(hashtextextended($1, 0))", [loanReturnLockKey(loanId)]); }
       catch { broken = true; }
     }
     // Destroy uncertain connections, releasing any session lock server-side.

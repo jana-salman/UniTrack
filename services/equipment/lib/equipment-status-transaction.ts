@@ -24,7 +24,7 @@ export function normalizeStatusOptions(options: StatusChangeOptions) {
   if (options.trackOperation !== undefined && typeof options.trackOperation !== "boolean") throw new Error("Invalid operation tracking option");
   return { expected, requestKey: key, expectedOperationKey: owner, trackOperation: options.trackOperation === true || owner !== undefined };
 }
-export async function updateEquipmentStatus(db: StatusDatabaseClient, itemId: string, newStatus: string, changedBy: string, labId: number, reason?: string, options: StatusChangeOptions = {}) {
+export async function updateEquipmentStatus(db: StatusDatabaseClient, itemId: string, newStatus: string, changedBy: string | null, labId: number, reason?: string, options: StatusChangeOptions = {}, beforeUpdate?: (db: StatusDatabaseClient) => Promise<void>) {
   const input = validateStatusChange(itemId, newStatus, reason);
   if (!Number.isSafeInteger(labId) || labId <= 0) throw new Error("Invalid laboratory ID");
   const { expected, requestKey, expectedOperationKey, trackOperation } = normalizeStatusOptions(options);
@@ -34,6 +34,7 @@ export async function updateEquipmentStatus(db: StatusDatabaseClient, itemId: st
   try {
     // A waiting replay must see the prior committed receipt, regardless of role defaults.
     await db.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+    await beforeUpdate?.(db);
     if (requestKey) await db.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [requestKey]);
     const result = await db.query(
       `SELECT id, lab_id, status${trackOperation ? ", status_request_key" : ""} FROM public.equipment_items WHERE id = $1 AND lab_id = $2 FOR UPDATE`, [input.itemId, labId]);

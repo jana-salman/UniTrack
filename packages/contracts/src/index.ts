@@ -17,12 +17,16 @@ export interface UserIdentity {
 }
 export interface ServiceIdentity {
   kind: "service";
-  sub: "gateway";
+  sub: "gateway" | "loans";
   role: "service";
   lab_id: null;
   rid: string;
 }
 export type InternalIdentity = UserIdentity | ServiceIdentity;
+
+// Both services use this key on the same PostgreSQL database.
+export const loanReturnLockKey = (loanId: string) => "loans:return:" + loanId.toLowerCase();
+export const overdueLeaseKey = (lease: string) => "loans:overdue:" + lease.toLowerCase();
 
 export {
   EQUIPMENT_ERROR_CONTRACT,
