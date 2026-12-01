@@ -1,5 +1,7 @@
 "use client";
 
+import Link from "next/link";
+
 import { useEffect, useRef, useState } from "react";
 import ReturnActions from "./return-actions";
 import {
@@ -217,6 +219,7 @@ export default function ReturnDetails({
           </ul>
         )}
       </div>
+      {loan.returned_at && <Link className="action-secondary" href={"/inspection/" + encodeURIComponent(loan.id)}>Review equipment inspection</Link>}
       {loan.returned_at && <section aria-labelledby="return-history-heading" className="rounded-xl border border-slate-200 bg-white p-5">
         <h2 id="return-history-heading" ref={historyHeading} tabIndex={-1} className="text-xl font-semibold text-slate-950">Return history</h2>
         {state.data.returnHistory ? <>
