@@ -31,7 +31,7 @@ beforeEach(() => {
   });
   vi.mocked(getReturnHistory).mockResolvedValue({ conditions: [condition], returnedAt: now.toISOString(), isLate: false });
   vi.mocked(hasActivePickup).mockResolvedValue(false);
-  query.mockImplementation(async (sql: string) => sql.startsWith("select case") ? { rows: [{ owner, active: false }] } : { rows: [] });
+  query.mockImplementation(async (sql: string) => sql.startsWith("select case") ? { rows: [{ owner, active: false }] } : { rows: [{ active: false }] });
   getItem.mockResolvedValue(item);
   changeStatus.mockResolvedValue({ changed: true });
 });
@@ -78,6 +78,18 @@ describe("return inspection", () => {
     await expect(resolve("repair")).rejects.toMatchObject({ status: 409 });
     vi.mocked(hasActivePickup).mockResolvedValueOnce(true);
     await expect(resolve("clear")).rejects.toMatchObject({ status: 409 });
+    expect(changeStatus).not.toHaveBeenCalled();
+  });
+
+  it("checks tracked-kit pickup resources under the shared custody lock", async () => {
+    query.mockImplementation(async (sql: string) => {
+      if (sql.includes("reservation_resources")) return { rows: [{ active: true }] };
+      return { rows: [{ owner, active: false }] };
+    });
+    await expect(resolve("clear")).rejects.toMatchObject({ status: 409 });
+    const statements = query.mock.calls.map(([sql]) => sql);
+    expect(statements.findIndex(sql => sql.includes("pg_advisory_xact_lock")))
+      .toBeLessThan(statements.findIndex(sql => sql.includes("reservation_resources")));
     expect(changeStatus).not.toHaveBeenCalled();
   });
 });

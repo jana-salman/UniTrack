@@ -1,6 +1,8 @@
 import "server-only";
 import { isProfileId, type UserIdentity } from "@unitrack/contracts";
 import { getDatabasePool } from "../db";
+import type { PoolClient } from "pg";
+import type { ReturnLoan } from "./types";
 import { LoansError } from "../errors";
 import type { ReturnEquipmentPort } from "./equipment-port";
 import { getReturnDetails, hasActivePickup } from "./queries";
@@ -26,6 +28,16 @@ export async function inspection(loanId: string, actor: UserIdentity, equipment:
   ]);
   if (!item) throw new LoansError(404, "equipment_missing", "Equipment item not found.");
   return { loan, item, conditions: history.conditions };
+}
+
+async function hasInspectionPickup(loan: ReturnLoan, client: PoolClient) {
+  const now = new Date();
+  if (await hasActivePickup(loan, now, client)) return true;
+  const result = await client.query<{ active: boolean }>(
+    "select exists (select 1 from public.reservation_resources where resource_item_id = $1 and lab_id = $2 and status = 'confirmed' and start_at <= $3 and end_at > $3) as active",
+    [loan.item_id, loan.lab_id, now],
+  );
+  return result.rows[0].active;
 }
 
 export async function resolveInspection(loanId: string, actor: UserIdentity, equipment: ReturnEquipmentPort, body: unknown) {
@@ -58,7 +70,7 @@ export async function resolveInspection(loanId: string, actor: UserIdentity, equ
     );
     const { owner, active } = evidence.rows[0] ?? {};
     if (!owner || active) throw conflict("The completed return could not be verified as eligible for inspection.");
-    if (outcome === "clear" && await hasActivePickup(loan, new Date(), client)) {
+    if (outcome === "clear" && await hasInspectionPickup(loan, client)) {
       throw conflict("An active pickup window prevents making this item available.");
     }
     const missingKey = "inspection:" + loanId + ":missing";
