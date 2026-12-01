@@ -64,5 +64,8 @@ describe("roles and navigation", () => {
     expect(markup.includes('href="/scan"')).toBe(
       role !== "student"
     );
+    expect(markup.includes('href="/my-reservations-and-loans"')).toBe(
+      role === "student"
+    );
   });
 });
