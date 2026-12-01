@@ -215,6 +215,20 @@ AFTER UPDATE OF status ON public.reservations
 FOR EACH ROW EXECUTE FUNCTION public.sync_reservation_resource_status();
 
 ALTER TABLE public.reservation_resources ENABLE ROW LEVEL SECURITY;
+
+-- Match the browser-role ACL boundary established by migration 006 even
+-- when the schema grants these roles default privileges on new tables.
+REVOKE ALL PRIVILEGES ON TABLE public.reservation_resources FROM PUBLIC;
+DO $$
+DECLARE
+  browser_role text;
+BEGIN
+  FOR browser_role IN SELECT rolname FROM pg_roles WHERE rolname IN ('anon', 'authenticated')
+  LOOP
+    EXECUTE format('REVOKE ALL PRIVILEGES ON TABLE public.reservation_resources FROM %I', browser_role);
+  END LOOP;
+END;
+$$;
 GRANT INSERT ON public.kits, public.kit_components TO unitrack_equipment_service;
 GRANT SELECT ON public.kits, public.kit_components TO unitrack_equipment_service;
 GRANT UPDATE (is_active) ON public.kit_components TO unitrack_equipment_service;

@@ -38,6 +38,10 @@ jobs:
       - name: Test public image audit
         run: python3 .github/scripts/test-audit-image.py
 
+      - name: Test hosted startup decisions offline
+        shell: pwsh
+        run: ./scripts/test-start-unitrack.ps1
+
       - name: Build shared packages
         run: npm run build:packages
 

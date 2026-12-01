@@ -39,6 +39,24 @@ BEGIN
      OR has_table_privilege('unitrack_loans_service', 'public.reservation_resources', 'UPDATE') THEN
     RAISE EXCEPTION 'S2-05 verification failed: Loans resource privileges are missing or too broad.';
   END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_class WHERE oid = 'public.reservation_resources'::regclass AND relrowsecurity
+  ) OR EXISTS (
+    SELECT 1
+    FROM pg_class c
+    CROSS JOIN LATERAL aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) AS acl
+    WHERE c.oid = 'public.reservation_resources'::regclass AND (acl.grantee = 0 OR acl.grantee IN (SELECT oid FROM pg_roles WHERE rolname IN ('anon', 'authenticated')))
+  ) OR EXISTS (
+    SELECT 1 FROM pg_roles
+    WHERE rolname IN ('anon', 'authenticated')
+      AND (
+        has_table_privilege(oid, 'public.reservation_resources', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+        OR has_any_column_privilege(oid, 'public.reservation_resources', 'SELECT,INSERT,UPDATE,REFERENCES')
+      )
+  ) THEN
+    RAISE EXCEPTION 'S2-05 verification failed: reservation resources lack RLS or have browser-role privileges.';
+  END IF;
+
   IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'reservation_resources' AND policyname = 'unitrack_loans_service_reservation_resources_insert')
      OR NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'kit_components' AND policyname = 'unitrack_equipment_service_kit_components_update') THEN
     RAISE EXCEPTION 'S2-05 verification failed: service RLS policies are missing.';
