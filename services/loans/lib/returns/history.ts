@@ -2,6 +2,7 @@ import "server-only";
 import type { OwnReturnProblem, PickupCondition, RecordedReturnCondition, ReturnHistory, ReturnProblemCondition } from "@unitrack/contracts";
 import { getDatabasePool } from "../db";
 import { NEW_DAMAGE_NOTE } from "./inspection";
+import { isPastDue } from "../loans/due-time";
 
 // Existing return writes persist an explicit additional-damage flag in this
 // generated note prefix. Do not infer past damage from today's Equipment state.
@@ -28,7 +29,7 @@ export function compareReturnProblems(pickup: Pick<ConditionRow, "kit_component_
 export async function getReturnHistory(loanId: string, itemId: string, labId: number, returnedAt: Date, dueDate: Date): Promise<ReturnHistory> {
   const result = await getDatabasePool().query<ConditionRow>(
     "select id, kit_component_id, condition_status, notes, recorded_at from public.condition_records where loan_id = $1 and item_id = $2 and lab_id = $3 and phase = 'return' order by recorded_at, id", [loanId, itemId, labId]);
-  return { returnedAt: returnedAt.toISOString(), isLate: returnedAt.getTime() > dueDate.getTime(), conditions: result.rows.map(recorded) };
+  return { returnedAt: returnedAt.toISOString(), isLate: isPastDue(dueDate.getTime(), returnedAt.getTime()), conditions: result.rows.map(recorded) };
 }
 export async function getOwnReturnProblems(borrowerId: string, labId: number): Promise<OwnReturnProblem[]> {
   const pool = getDatabasePool();
