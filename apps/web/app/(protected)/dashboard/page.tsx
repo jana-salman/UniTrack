@@ -1,10 +1,11 @@
 import Link from "next/link";
-import { Suspense } from "react";
+import { Fragment, Suspense } from "react";
 import { requirePageProfile } from "@/lib/auth/authorization";
 import { Icon } from "@/components/icon";
 import { PageHeading } from "@/components/page-heading";
 import { PageStatus } from "@/components/page-status";
 import { workspaceLinks } from "@/components/workspace-links";
+import MyReservations from "./my-reservations";
 import ReturnProblems from "./return-problems";
 
 export const instant = false;
@@ -27,7 +28,12 @@ async function DashboardContent() {
           </li>
         ))}
       </ul>
-      {profile.role === "student" && <ReturnProblems key={`${profile.id}:${profile.lab_id}`} />}
+      {profile.role === "student" && (
+        <Fragment key={profile.id + ":" + profile.lab_id}>
+          <MyReservations />
+          <ReturnProblems />
+        </Fragment>
+      )}
     </>
   );
 }

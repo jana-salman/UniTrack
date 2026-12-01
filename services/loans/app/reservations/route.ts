@@ -2,6 +2,17 @@ import { requireUser } from "../../lib/authorization";
 import { equipmentHttp } from "../../lib/equipment-http";
 import { LoansError, loansFailure } from "../../lib/errors";
 import { createReservation } from "../../lib/reservations/create";
+import { getOwnReservations } from "../../lib/reservations/read";
+
+export async function GET(request: Request) {
+  try {
+    const actor = await requireUser(request, ["student"]);
+    const reservations = await getOwnReservations(actor.sub, actor.lab_id);
+    return Response.json(reservations, { headers: { "Cache-Control": "private, no-store", "X-Request-Id": actor.rid } });
+  } catch (error) {
+    return loansFailure(error);
+  }
+}
 
 export async function POST(request: Request) {
   try {

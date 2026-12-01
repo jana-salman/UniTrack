@@ -1,0 +1,10 @@
+{
+  "revision": "bb05d421b5c801cf755b2dad91cf6069043d1762",
+  "runId": "46465600452",
+  "attempt": 1,
+  "images": {
+    "users": "ghcr.io/jana-salman/unitrack-users@sha256:8dd0c9f409e4283550b21338b6e78c663c42b02caf1ab32768ca513d944f73ec",
+    "equipment": "ghcr.io/jana-salman/unitrack-equipment@sha256:0e5655290233318e085ef0f60b09890951550f4aa386d18e2442bdf8fc85397d",
+    "loans": "ghcr.io/jana-salman/unitrack-loans@sha256:eb0e985742567784ff5f937c96d01740243ef430766e9fffe32a4b48c9061800"
+  }
+}

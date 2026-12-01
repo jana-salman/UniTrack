@@ -93,6 +93,26 @@ describe("authenticateWithPassword", () => {
     expect(deps.signIn).not.toHaveBeenCalled();
   });
 
+  it("clears a new Auth session when Users cannot verify the profile", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const deps = dependencies({
+        findProfile: vi.fn().mockRejectedValue(new Error("synthetic diagnostic canary")),
+      });
+      const result = await authenticateWithPassword(
+        activeStudent.university_email,
+        "password",
+        ["mail.aub.edu"],
+        deps,
+      );
+      expect(result).toMatchObject({ ok: false, code: "service_unavailable" });
+      expect(deps.signOut).toHaveBeenCalledOnce();
+      expect(log.mock.calls).toEqual([["login: findProfile failed"]]);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it("rejects an inactive profile and clears the new local session", async () => {
     const deps = dependencies({
       findProfile: vi.fn().mockResolvedValue({

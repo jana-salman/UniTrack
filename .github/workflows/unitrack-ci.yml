@@ -1,0 +1,197 @@
+name: UniTrack CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Test, lint, type-check, and build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js and cache npm downloads
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          # Match the Node.js version in the root Dockerfile.
+          node-version: "24.22.3"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Test public image audit
+        run: python3 .github/scripts/test-audit-image.py
+
+      - name: Test hosted startup decisions offline
+        shell: pwsh
+        run: ./scripts/test-start-unitrack.ps1
+
+      - name: Build shared packages
+        run: npm run build:packages
+
+      - name: Run workspace tests
+        env:
+          # The PostgreSQL integration suites opt in through this variable.
+          UNITRACK_TEST_DATABASE_URL: ""
+        run: npm run test --workspaces --if-present
+
+      - name: Lint workspaces
+        run: npm run lint
+
+      - name: Generate Next.js route types
+        run: npm run typegen
+
+      - name: Type-check workspaces
+        run: npm run typecheck --workspaces --if-present
+
+      - name: Build Web
+        # The existing next/font/google setup downloads public Geist font assets.
+        env:
+          # Compilation-only public placeholders. The .invalid host cannot resolve.
+          NEXT_PUBLIC_SUPABASE_URL: https://unitrack-ci.invalid
+          NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: unitrack-ci-public-placeholder
+        run: npm run build --workspace=@unitrack/web
+
+      - name: Build Users
+        run: npm run build --workspace=@unitrack/users
+
+      - name: Build Equipment
+        run: npm run build --workspace=@unitrack/equipment
+
+      - name: Build Loans
+        run: npm run build --workspace=@unitrack/loans
+
+      - name: Build and audit all four Docker targets without publishing
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          archive=$(mktemp "$RUNNER_TEMP/unitrack-audit.XXXXXXXX")
+          trap 'rm -f -- "$archive"' EXIT
+          findings=0
+          for target in web users equipment loans; do
+            image="ghcr.io/jana-salman/unitrack-$target:audit-$GITHUB_SHA"
+            args=()
+            if [[ "$target" == web ]]; then
+              args+=(--build-arg NEXT_PUBLIC_SUPABASE_URL=https://unitrack-ci.invalid)
+              args+=(--build-arg NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=unitrack-ci-public-placeholder)
+            fi
+            docker build --platform linux/amd64 --target "$target" --tag "$image" \
+              --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --label "org.opencontainers.image.title=UniTrack $target" "${args[@]}" .
+            docker run --rm --network none -i --entrypoint node "$image" - "$target" < .github/scripts/verify-runtime-image.cjs
+            docker image save --output "$archive" "$image"
+            python3 .github/scripts/audit-image.py "$archive" "$image" "$GITHUB_SHA" "$target" || findings=1
+          done
+          exit "$findings"
+
+  publish:
+    name: Publish ${{ matrix.target }} audited public image
+    needs: validate
+    if: >-
+      ${{ success() && github.event_name == 'workflow_dispatch' &&
+          github.ref == 'refs/heads/main' && github.repository == 'jana-salman/UniTrack' &&
+          vars.UNITRACK_GHCR_APPROVED_SHA == github.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: web
+            tag_prefix: ci-test-sha
+            description: NON-PRODUCTION CI test image with synthetic Auth settings
+            build_args: |
+              NEXT_PUBLIC_SUPABASE_URL=https://unitrack-ci.invalid
+              NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=unitrack-ci-public-placeholder
+          - target: users
+            tag_prefix: sha
+            description: UniTrack Users service
+          - target: equipment
+            tag_prefix: sha
+            description: UniTrack Equipment service
+          - target: loans
+            tag_prefix: sha
+            description: UniTrack Loans service
+    env:
+      IMAGE_REF: ghcr.io/jana-salman/unitrack-${{ matrix.target }}:${{ matrix.tag_prefix }}-${{ github.sha }}-run-${{ github.run_id }}-${{ github.run_attempt }}
+      TARGET: ${{ matrix.target }}
+      DOCKER_BUILD_RECORD_UPLOAD: "false"
+
+    steps:
+      - name: Check out the validated commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build and load the runtime image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile
+          target: ${{ matrix.target }}
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ${{ env.IMAGE_REF }}
+          build-args: ${{ matrix.build_args || '' }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.title=UniTrack ${{ matrix.target }}
+            org.opencontainers.image.description=${{ matrix.description }}
+
+      - name: Verify runtime image and source labels
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.source" }}' "$IMAGE_REF")" = "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$IMAGE_REF")" = "$GITHUB_SHA"
+          docker run --rm --network none -i --entrypoint node "$IMAGE_REF" - "$TARGET" < .github/scripts/verify-runtime-image.cjs
+
+      - name: Audit exact image config and every layer before public release
+        shell: bash
+        run: |
+          archive=$(mktemp "$RUNNER_TEMP/unitrack-image.XXXXXXXX")
+          trap 'rm -f -- "$archive"' EXIT
+          docker image save --output "$archive" "$IMAGE_REF"
+          python3 .github/scripts/audit-image.py "$archive" "$IMAGE_REF" "$GITHUB_SHA" "$TARGET"
+
+      - name: Sign in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push audited image and record registry digest
+        shell: bash
+        run: |
+          docker push "$IMAGE_REF"
+          digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE_REF")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf '### %s\n\nTag: `%s`\n\nDigest reference: `%s@%s`\n' \
+            "$TARGET" "$IMAGE_REF" "${IMAGE_REF%:*}" "$digest" >> "$GITHUB_STEP_SUMMARY"

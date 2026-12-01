@@ -34,7 +34,7 @@ async function seed(index: number, state: string, reservationEndAt?: string): Pr
   const reservationId = uuid("53200000", index);
   const loanId = uuid("53300000", index);
   const startAt = new Date(Date.now() - 60_000);
-  const endAt = new Date(Date.now() + 86_400_000);
+  const endAt = reservationEndAt ? new Date(reservationEndAt) : new Date(Date.now() + 86_400_000);
   const borrowedAt = new Date();
   const operation = {
     fingerprint: "a".repeat(64),

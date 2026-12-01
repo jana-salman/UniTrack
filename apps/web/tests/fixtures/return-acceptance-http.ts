@@ -39,7 +39,7 @@ export const fixture = {
   async readMine(query = "") { return ownProblems(new Request("http://web.test/api/returns/problems/mine" + query, { headers: { "X-Borrower-Id": actorId, "X-Lab-Id": "999" } })); },
   async directMine(identity?: InternalIdentity | string) { const token = typeof identity === "string" ? identity : identity ? await signInternalToken(identity, secret) : undefined; return nativeFetch(loansUrl + "/returns/problems/mine?borrowerId=" + borrowerId, { headers: token ? { Authorization: "Bearer " + token } : {} }); },
   async directLabels(identity?: InternalIdentity | string, staffEndpoint = false) { const token = typeof identity === "string" ? identity : identity ? await signInternalToken(identity, secret) : undefined; return nativeFetch(equipmentUrl + "/items/" + itemId + (staffEndpoint ? "/components" : "/component-labels"), { headers: token ? { Authorization: "Bearer " + token } : {} }); },
-  async confirmAgain(body: unknown) { return POST(new Request("http://web.test/api/returns/" + loanId, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }), { params: Promise.resolve({ loanId }) }); },
+  async confirmAgain(body: unknown) { return POST(new Request("http://web.test/api/returns/" + loanId, { method: "POST", headers: { "Content-Type": "application/json", Origin: "http://web.test" }, body: JSON.stringify(body) }), { params: Promise.resolve({ loanId }) }); },
 };
 const servers: Server[] = [];
 let loansUrl: string, equipmentUrl: string, usersUrl: string;
@@ -132,6 +132,7 @@ beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     if (typeof input === "string" && input.startsWith("/api/")) {
       const request = new Request("http://web.test" + input, init);
+      if (request.method === "POST") request.headers.set("Origin", "http://web.test");
       if (input.startsWith("/api/returns/problems/mine")) return ownProblems(request);
       if (input.startsWith("/api/returns/")) {
         const context = { params: Promise.resolve({ loanId: decodeURIComponent(new NodeURL(request.url).pathname.split("/")[3] ?? "") }) };

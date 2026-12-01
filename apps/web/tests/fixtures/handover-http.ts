@@ -40,7 +40,7 @@ export const fixture = {
   get profile() { return mocks.profile; },
   get equipmentQuery() { return mocks.equipmentQuery; },
   browser(method: "GET" | "POST", body?: unknown, headers: Record<string, string> = {}) {
-    return new Request("http://web.test/api/handover/" + reservationId, { method, headers: { "Content-Type": "application/json", ...headers }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    return new Request("http://web.test/api/handover/" + reservationId, { method, headers: { "Content-Type": "application/json", ...(method === "POST" ? { Origin: "http://web.test" } : {}), ...headers }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
   },
   context: (id = reservationId) => ({ params: Promise.resolve({ reservationId: id }) }),
   async direct(path: string, identity: UserIdentity | null, method = "GET", body?: unknown) {
@@ -137,10 +137,12 @@ beforeEach(() => {
     if (input === "/api/handover") return LIST(new Request("http://web.test/api/handover", init));
     if (typeof input === "string" && /^\/api\/handover\/[^/]+\/recover$/.test(input)) {
       const request = new Request("http://web.test" + input, init);
+      request.headers.set("Origin", "http://web.test");
       return RECOVER(request, fixture.context(decodeURIComponent(input.split("/")[3])));
     }
     if (typeof input === "string" && input.startsWith("/api/handover/")) {
       const request = new Request("http://web.test" + input, init);
+      if (request.method === "POST") request.headers.set("Origin", "http://web.test");
       const context = fixture.context(decodeURIComponent(new NodeURL(request.url).pathname.split("/")[3] ?? ""));
       return request.method === "POST" ? POST(request, context) : GET(request, context);
     }

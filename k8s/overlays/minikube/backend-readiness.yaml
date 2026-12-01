@@ -1,0 +1,37 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend-readiness
+spec:
+  template:
+    spec:
+      containers:
+        - name: app
+          # Startup still checks /health. Admit traffic only after a database login and query.
+          readinessProbe:
+            exec:
+              command:
+                - node
+                - -e
+                - |
+                  const { Client } = require("pg");
+                  async function check() {
+                    const connectionString = process.env.DATABASE_URL;
+                    if (!connectionString?.trim()) throw new Error();
+                    const client = new Client({
+                      connectionString,
+                      connectionTimeoutMillis: 2000,
+                      statement_timeout: 1500,
+                      query_timeout: 2000,
+                    });
+                    try {
+                      await client.connect();
+                      await client.query("SELECT 1");
+                    } finally {
+                      await client.end();
+                    }
+                  }
+                  check().catch(() => { process.exitCode = 1; });
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 2

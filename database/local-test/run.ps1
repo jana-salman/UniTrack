@@ -1,10 +1,16 @@
 [CmdletBinding()]
-param([switch]$KeepDatabase)
+param(
+  [switch]$KeepDatabase,
+  [switch]$Minikube
+)
 
 $ErrorActionPreference = 'Stop'
 $composeFile = Join-Path $PSScriptRoot 'compose.yaml'
 $repositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $projectName = 'unitrack-sprint2-verification'
+if ($Minikube) {
+  $projectName = 'unitrack-minikube-db-test'
+}
 $databaseUrl = 'postgresql://unitrack_local_test:local_test_only@127.0.0.1:55433/unitrack_test'
 $containerStarted = $false
 $runSucceeded = $false
@@ -23,6 +29,19 @@ function Invoke-PsqlFile([string]$path, [string]$step) {
   Assert-LastExitCode $step
 }
 try {
+  if ($Minikube) {
+    # Refuse to reuse or clean up a previously created integration database.
+    $projectFilter = "label=com.docker.compose.project=$projectName"
+    $existingContainers = docker ps --all --quiet --filter $projectFilter
+    Assert-LastExitCode 'Check for existing Minikube test containers'
+    $existingVolumes = docker volume ls --quiet --filter $projectFilter
+    Assert-LastExitCode 'Check for existing Minikube test volumes'
+    $existingNetworks = docker network ls --quiet --filter $projectFilter
+    Assert-LastExitCode 'Check for existing Minikube test networks'
+    if ($existingContainers -or $existingVolumes -or $existingNetworks) {
+      throw 'The Minikube test project already exists. Inspect it before running the harness again.'
+    }
+  }
   Write-Host 'Starting isolated disposable PostgreSQL on 127.0.0.1:55433...'
   # Request cleanup before startup so a partial create/start failure cannot
   # leave this explicitly named local project behind.
@@ -92,6 +111,23 @@ try {
   Write-Host 'Applying and verifying C3/C4 reservation status protection locally...'
   Invoke-PsqlFile '/workspace/database/migrations/S2-01_reservation_status_protection.sql' 'Reservation status protection migration'
   Invoke-PsqlFile '/workspace/database/local-test/verify_S2-01_status_protection.sql' 'Reservation status protection verification'
+  # Run the hosted catalog/data probes against this disposable migrated fixture.
+  $hostedSchema = docker compose --project-name $projectName --file $composeFile exec -T postgres `
+    psql -X --set ON_ERROR_STOP=1 --tuples-only --no-align --field-separator '|' `
+    --username unitrack_local_test --dbname unitrack_test `
+    --file /workspace/database/verification/hosted-schema-read-only.sql
+  Assert-LastExitCode 'Hosted catalog check on disposable schema'
+  $signatureRows = @($hostedSchema -match '^(002|003|004|005|006|007|C430PRJCT-4[01]|S2-02|S2-05|S2-01 status)\|')
+  if ($signatureRows.Count -eq 0 -or @($signatureRows -notmatch '\|t$').Count -or $hostedSchema -notcontains 't|t|t|t|t') {
+    throw 'Hosted catalog check did not recognize the migrated disposable schema and final Loans grants.'
+  }
+  $hostedData = docker compose --project-name $projectName --file $composeFile exec -T postgres `
+    psql -X --set ON_ERROR_STOP=1 --tuples-only --no-align --field-separator '|' `
+    --username unitrack_local_test --dbname unitrack_test `
+    --file /workspace/database/verification/hosted-data-preflight-read-only.sql
+  Assert-LastExitCode 'Hosted data check on disposable fixtures'
+  if ($hostedData -notcontains 'f|f|f|f') { throw 'Disposable fixtures unexpectedly tripped a hosted data conflict probe.' }
+  Write-Host 'PASS: hosted catalog and data probes on the disposable migrated test database.'
   Push-Location $repositoryRoot
   try {
     Write-Host 'Building shared workspace packages used by the integration tests...'
@@ -140,7 +176,7 @@ try {
 finally {
   if ($containerStarted -and $KeepDatabase -and $runSucceeded) {
     Write-Host 'Keeping the disposable PostgreSQL container running for local browser acceptance.'
-    Write-Host 'After testing, run: docker compose --project-name unitrack-sprint2-verification --file .\database\local-test\compose.yaml down --volumes --remove-orphans'
+    Write-Host "After testing, run: docker compose --project-name $projectName --file .\database\local-test\compose.yaml down --volumes --remove-orphans"
   }
   elseif ($containerStarted) {
     Write-Host 'Removing the disposable PostgreSQL container and temporary data...'

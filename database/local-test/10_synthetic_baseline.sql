@@ -6,6 +6,8 @@ BEGIN;
 -- away from Supabase's browser-facing roles. They never leave this container.
 GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO anon, authenticated;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO anon, authenticated;
+-- Cover inherited defaults when S2-05 creates reservation_resources after 006.
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO PUBLIC, anon, authenticated;
 -- Deliberately excessive disposable privileges prove 006 normalizes a safe
 -- pre-existing service group before installing the reviewed matrix.
 GRANT CREATE ON SCHEMA public TO unitrack_users_service;

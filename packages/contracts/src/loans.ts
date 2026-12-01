@@ -3,28 +3,54 @@ export interface LoanDueDate {
   dueDate: string;
 }
 
-export interface Reservation {
+const RESERVATION_STATUSES = ["pending", "confirmed", "cancelled", "fulfilled", "expired"] as const;
+export type ReservationStatus = typeof RESERVATION_STATUSES[number];
+
+type ReservationSummary = {
   id: string;
   item_id: string;
-  borrower_id: string;
-  lab_id: number;
   start_at: string;
   end_at: string;
+  status: ReservationStatus;
+};
+
+export interface ReservationRecord extends ReservationSummary {
+  borrower_id: string;
+  lab_id: number;
+}
+
+export interface Reservation extends ReservationRecord {
   status: "confirmed";
 }
 
+export interface StudentReservation extends ReservationSummary {
+  itemName: string | null;
+}
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-export function isReservation(value: unknown): value is Reservation {
+function isReservationSummary(value: unknown): value is ReservationSummary & Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const row = value as Record<string, unknown>;
   return typeof row.id === "string" && UUID.test(row.id)
     && typeof row.item_id === "string" && UUID.test(row.item_id)
-    && typeof row.borrower_id === "string" && UUID.test(row.borrower_id)
-    && Number.isSafeInteger(row.lab_id) && (row.lab_id as number) > 0
     && typeof row.start_at === "string" && Number.isFinite(Date.parse(row.start_at))
     && typeof row.end_at === "string" && Number.isFinite(Date.parse(row.end_at))
     && Date.parse(row.end_at as string) > Date.parse(row.start_at as string)
-    && row.status === "confirmed";
+    && RESERVATION_STATUSES.some(status => status === row.status);
+}
+
+export function isReservationRecord(value: unknown): value is ReservationRecord {
+  return isReservationSummary(value)
+    && typeof value.borrower_id === "string" && UUID.test(value.borrower_id)
+    && typeof value.lab_id === "number" && Number.isSafeInteger(value.lab_id) && value.lab_id > 0;
+}
+
+export function isReservation(value: unknown): value is Reservation {
+  return isReservationRecord(value) && value.status === "confirmed";
+}
+
+export function isStudentReservation(value: unknown): value is StudentReservation {
+  return isReservationSummary(value) && (typeof value.itemName === "string" || value.itemName === null);
 }
 
 export function isLoanDueDate(value: unknown): value is LoanDueDate {

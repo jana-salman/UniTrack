@@ -1,0 +1,62 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: unitrack
+
+resources:
+  - ../../base
+
+images:
+  - name: unitrack-web
+    newTag: local-auth-step4c
+  - name: unitrack-users
+    newName: ghcr.io/jana-salman/unitrack-users
+    digest: sha256:dfbd697005707360668e5b6d531e8115d145f82830081e8d96b5fef88e5e91b4
+  - name: unitrack-equipment
+    newName: ghcr.io/jana-salman/unitrack-equipment
+    digest: sha256:0efd8a22147ea2b5865e86a7f990305ab6b1f645a300cf7f012f07fcd5953aff
+  - name: unitrack-loans
+    newName: ghcr.io/jana-salman/unitrack-loans
+    digest: sha256:68ae642a4b4101d22a3f00f8ea681fb42fd58fd262818b572902da386f9fc6ec
+
+configMapGenerator:
+  - name: unitrack-minikube-config
+    literals:
+      - ALLOWED_EMAIL_DOMAINS=mail.aub.edu,aub.edu.lb
+      # Verified against the disposable Docker PostgreSQL route in Step 3B.
+      - LOANS_DATABASE_SESSION_AFFINITY=confirmed
+
+patches:
+  - path: runtime-env.yaml
+  - path: backend-readiness.yaml
+    target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: users|equipment|loans
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: runtime-defaults
+      spec:
+        minReadySeconds: 5
+        strategy:
+          type: RollingUpdate
+          rollingUpdate:
+            maxUnavailable: 0
+            maxSurge: 1
+        template:
+          spec:
+            containers:
+              - name: app
+                env:
+                  - name: INTERNAL_JWT_SECRET
+                    valueFrom:
+                      secretKeyRef:
+                        name: unitrack-internal-auth
+                        key: INTERNAL_JWT_SECRET
+                        optional: false

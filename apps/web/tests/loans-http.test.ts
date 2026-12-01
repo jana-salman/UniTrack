@@ -94,7 +94,7 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllEnvs());
 const context = () => ({ params: Promise.resolve({ loanId }) });
-function browser(method = "POST", value: unknown = body) { return new Request("http://web.test/api/returns/" + loanId, { method, headers: { "Content-Type": "application/json", "X-Request-Id": "return-http", Authorization: "Bearer browser-forged", "X-Role": "lab_manager", "X-Lab-Id": "999" }, ...(method === "POST" ? { body: JSON.stringify(value) } : {}) }); }
+function browser(method = "POST", value: unknown = body) { return new Request("http://web.test/api/returns/" + loanId, { method, headers: { "Content-Type": "application/json", Origin: "http://web.test", "X-Request-Id": "return-http", Authorization: "Bearer browser-forged", "X-Role": "lab_manager", "X-Lab-Id": "999" }, ...(method === "POST" ? { body: JSON.stringify(value) } : {}) }); }
 async function internal(path: string, identity: UserIdentity = actor, method = "GET", value?: unknown) {
   return fetch(loansUrl + path, { method, headers: { Authorization: "Bearer " + await signInternalToken(identity, secret), "Content-Type": "application/json" }, ...(value === undefined ? {} : { body: JSON.stringify(value) }) });
 }
