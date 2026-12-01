@@ -46,6 +46,10 @@ export function workspaceLinks(role: ProfileRole): WorkspaceLink[] {
         : "Identify equipment from its QR label.",
     });
   }
+  if (role === "lab_assistant") links.push({
+    href: "/inspection", label: "Pending inspections", icon: "equipment",
+    description: "Review equipment returned for inspection.",
+  });
   if (role === "lab_manager") links.push(...management);
   return links;
 }

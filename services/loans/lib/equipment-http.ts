@@ -142,3 +142,12 @@ export function inspectionEquipmentHttp(identity: UserIdentity): ReturnEquipment
     },
   };
 }
+
+export async function getInspectionCandidates(identity: UserIdentity, ids: string[]) {
+  const query = new URLSearchParams(ids.map(id => ["id", id]));
+  const payload = await call(identity, "/items/inspection-candidates?" + query);
+  if (!Array.isArray(payload)) throw uncertain();
+  return payload.filter((row): row is { id: string; name: string; owner: string } =>
+    row && typeof row.id === "string" && ids.includes(row.id) &&
+    typeof row.name === "string" && typeof row.owner === "string");
+}
