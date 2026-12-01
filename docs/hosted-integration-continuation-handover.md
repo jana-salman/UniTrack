@@ -131,6 +131,23 @@ Use the commands in the recovery guide for any real export only after all owner 
 
 ## Final acceptance
 
+### Hosted browser acceptance on 1 December 2026
+
+The operator reported the following manual checks passed at `http://localhost:4301`. The database write pause remained active, and the checks made no application record changes.
+
+- Lab Assistant sign-in opened the correct dashboard. The equipment catalogue showed existing records, availability, and condition statuses. Name search, category filtering, asset-code lookup, and replacement QR label display passed.
+- Manual UUID identification and reservation/loan matching passed.
+- Sign-out and fresh sign-in with an original Student account opened the correct dashboard. Existing reservations and historical return-problem records were visible, and the session persisted after refreshing.
+- Unauthenticated dashboard access redirected to the login page. Student access to the staff-only `/scan` page returned Access Denied.
+
+Before final sign-off, have the remaining four account owners sign in privately and confirm their role dashboards. Historical identity verification remains partial.
+
+The operator confirmed a Student reservation for Digital Multimeter 1 (`DEMO-ELEC-008`) on 2–3 December 2026 and verified that a second reservation for the same item and dates was rejected as an overlap. A read-only database check found exactly one matching reservation, in `confirmed` status. The test reservation is preserved pending owner approval for staff handover, return, and record retention. After approval, complete that workflow and verify the resulting reservation, equipment, and condition history.
+
+A read-only check on 1 December found no demo reservation eligible for pickup at the time of the check. The confirmed multimeter reservation is the candidate once its December 2 pickup window opens. Camera scanning and the hosted handover and return are pending.
+
+Add the sanitized acceptance outcome to PR #41, obtain review of the final diff and required checks, and request owner approval before marking the draft ready or merging.
+
 - Recovery: protective configuration verified, approved archive authenticated and restored, app data/schema/roles and the six original identities recoverable within the agreed scope, managed limitations accepted.
 - Database: all 31 signatures and five final Loans flags, 11 intended RLS tables, protected reservation resources, expected effective grants and cross-service denials, legacy data and original identities preserved.
 - Infrastructure: four Ready Deployments with exact image IDs, successful health and readiness probes, no unexplained restarts, functioning internal Services and actual scoped Pod database connections. Hosted on localhost:4301; local fallback still functions on localhost:4300.
