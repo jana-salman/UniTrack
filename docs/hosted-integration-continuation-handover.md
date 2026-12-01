@@ -146,14 +146,22 @@ On 1 December, the operator completed the authorized same-day reservation-to-ret
 
 A focused read-only database check verified one fulfilled reservation linked to one closed, on-time loan, with matching equipment, borrower, and lab. It found one pickup condition record and one return condition record. The recorded return condition and current item condition were both `good`. The history entries linked to the exact handover and return operations showed `available` → `checked_out` → `available` in order.
 
-Four original account owners still need to sign in privately and confirm their role dashboards. Manual UUID identification passed, and physical camera scanning remains untested. All six current account/profile mappings were preserved. Historical identity verification against the original baseline remains partial. Port 4300 was left untouched, and the local fallback was absent from the tested Minikube profile.
+- **S1-09 and S1-13 — Laptop camera PASS.** The laptop camera scanned the FPGA equipment QR label displayed on a phone and automatically identified the correct item.
+- **S1-13 — Permission denial and fallback PASS.** With camera access blocked, the scanner displayed the denial message. Manual UUID entry identified the correct equipment while the block remained in effect.
+- **S1-13 — Android Chrome and iPhone Safari UNVERIFIED.** Native phone-browser scans were deferred.
+
+- **S1-05 — Original account sign-in PASS.** All six original accounts signed in to the hosted Kubernetes deployment: three Students, one Professor, one Lab Assistant, and one Lab Manager.
+- **S1-06 — Dashboard and role routing PASS.** All six accounts showed their expected role dashboard and laboratory assignment, with correct navigation for all four roles. The representative authorization evidence is the signed-out dashboard redirect and Student denial on `/scan` recorded above. The refresh result applies to the one Student session recorded above.
+- **C430PRJCT-28 — Manager navigation PASS.** The Lab Manager saw the expected role-specific navigation, including the Equipment and Categories entries covered by this card.
+
+All six current account/profile mappings were preserved. Historical identity verification against the original baseline remains partial. Port 4300 was left untouched, and the local fallback was absent from the tested Minikube profile.
 
 Add the sanitized acceptance outcome to PR #41, obtain review of the final diff and required checks, and request owner approval before marking the draft ready or merging.
 
 - Recovery: protective configuration verified, approved archive authenticated and restored, app data/schema/roles and the six original identities recoverable within the agreed scope, managed limitations accepted.
-- Database: all 31 signatures and five final Loans flags, 11 intended RLS tables, protected reservation resources, expected effective grants and cross-service denials, legacy data and original identities preserved.
+- Database: all 31 signatures and five final Loans flags, 11 intended RLS tables, protected reservation resources, expected effective grants and cross-service denials, legacy data and all six current account/profile mappings preserved.
 - Infrastructure: four Ready Deployments with exact image IDs, successful health and readiness probes, no unexplained restarts, functioning internal Services and actual scoped Pod database connections. Hosted on `localhost:4301`. Port 4300 was left untouched, and the local fallback was absent from the tested Minikube profile.
-- Account-owner tests after authorization: original sign-in, UUID and email/profile correspondence, role and lab-specific dashboards, refresh, logout, unauthorized route/API and cross-lab denials. Account owners enter passwords privately.
+- Account-owner acceptance: all six original sign-ins, expected role dashboards, laboratory assignments, and navigation passed. The representative session and authorization results are recorded above.
 - Authorized reads: existing equipment/categories/kits and reservations/loans displayed correctly. Hosted write tests require named test records, accounts and cleanup/retention agreement. Verify availability, reservation and overlap protection, Lab Assistant handover, return, equipment status/condition history, manager updates, and refusal of unauthorized operations. Preserve original records.
 
 ## Ready-to-paste Codex continuation prompt
