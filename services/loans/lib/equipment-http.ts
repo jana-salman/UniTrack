@@ -87,7 +87,11 @@ export function equipmentHttp(identity: UserIdentity): ReturnEquipmentPort & {
   return {
     getItem: (id, labId) => getItem(identity, id, labId),
     changeStatus: input => changeStatus(identity, input),
-    async getComponents() { throw new Error("Components are aggregated by the gateway."); },
+    async getComponents(itemId) {
+      const rows = await call(identity, "/items/" + encodeURIComponent(itemId) + "/components");
+      if (!Array.isArray(rows) || !rows.every(isEquipmentComponentSnapshot)) throw uncertain();
+      return rows.map(row => ({ id: row.id, name: row.component_name }));
+    },
     async getReservationItem(id) {
       try {
         const data = await call(identity, "/items/" + encodeURIComponent(id));

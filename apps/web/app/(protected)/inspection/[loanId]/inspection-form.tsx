@@ -6,6 +6,7 @@ import { statusLabel } from "@/lib/handover-view";
 
 type Details = {
   item: { id: string; name: string; status: string };
+  components?: { id: string; name: string }[];
   conditions: { id: string; kitComponentId: string | null; conditionStatus: string; notes: string | null }[];
 };
 
@@ -63,13 +64,15 @@ export default function InspectionForm({ loanId }: { loanId: string }) {
 
   if (!details) return error ? <p role="alert">{error}</p> : <PageStatus>Loading inspection...</PageStatus>;
 
+  const componentLabel = (id: string) => details.components?.find(component => component.id === id)?.name ?? "Component " + id;
+
   return <section className="panel space-y-4 p-5">
     <h2>{details.item.name}</h2>
     <p className="break-all">{details.item.id}</p>
     <p>Current status: {statusLabel(details.item.status)}</p>
     <h3>Recorded return conditions</h3>
     {details.conditions.length ? <ul className="space-y-3">{details.conditions.map(row => <li key={row.id}>
-      <p className="break-all">{row.kitComponentId ? "Component " + row.kitComponentId : "Equipment"}: {row.conditionStatus}</p>
+      <p className="break-all">{row.kitComponentId ? componentLabel(row.kitComponentId) : "Equipment"}: {row.conditionStatus}</p>
       {row.notes && <p className="whitespace-pre-wrap">{row.notes}</p>}
     </li>)}</ul> : <p>No return conditions are recorded.</p>}
     {saved && <p role="status">Inspection decision recorded.</p>}
@@ -91,7 +94,7 @@ export default function InspectionForm({ loanId }: { loanId: string }) {
             return <label key={row.id} className="block break-all"><input type="checkbox" required checked={recovered.includes(id)} onChange={event => {
               setRecovered(event.target.checked ? [...recovered, id] : recovered.filter(value => value !== id));
               setConfirmed(false);
-            }} /> Component recovered: {id}</label>;
+            }} /> Component recovered: {componentLabel(id)}</label>;
           })}
           <label className="block">Inspection note
             <textarea className="block w-full" required maxLength={1000} value={note} onChange={event => { setNote(event.target.value); setConfirmed(false); }} />
