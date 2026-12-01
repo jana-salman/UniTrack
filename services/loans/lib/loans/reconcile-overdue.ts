@@ -66,7 +66,7 @@ export function startOverdueReconciliation(): void {
   globalThis.unitrackOverdueWorkerStarted = true;
   async function run() {
     try { await reconcileOverdueLoans(); }
-    catch { console.warn("Loans overdue reconciliation failed. It will retry on the next sweep."); }
+    catch { process.emitWarning("Loans overdue reconciliation failed and will retry.", { code: "UNITRACK_OVERDUE_SWEEP" }); }
     finally { setTimeout(run, POLL_INTERVAL_MS).unref(); }
   }
   void run();

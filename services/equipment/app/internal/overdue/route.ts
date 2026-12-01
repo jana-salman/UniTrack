@@ -27,7 +27,7 @@ export async function PATCH(request: Request): Promise<Response> {
     try {
       const result = await updateEquipmentStatus(client, body.itemId, "overdue", null, body.labId,
         "Active loan passed its due time.", { expectedStatus: ["checked_out"] }, async db => {
-          // Join Loans' custody lock before verifying its per-request lease. Even if
+          // Acquire the shared custody lock before verifying the request lease. Even if
           // the caller times out after this check, a return must wait for our commit.
           const custody = await db.query("select pg_try_advisory_xact_lock_shared(hashtextextended($1, 0)) as locked", [loanReturnLockKey(body.loanId)]);
           if (!custody.rows[0]?.locked) throw new EquipmentStatusConflictError();
