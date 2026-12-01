@@ -4,6 +4,7 @@ import {
   isEquipmentComponentSnapshot,
   isEquipmentItemSnapshot,
   isEquipmentStatusChangeResult,
+  type InternalIdentity,
   type UserIdentity,
 } from "@unitrack/contracts";
 import type { ReturnEquipmentPort, ReturnEquipmentItem, ReturnStatusChange } from "./returns/equipment-port";
@@ -34,7 +35,7 @@ function reservationEquipmentFailure(error: unknown): never {
 // The caller supplies a VERIFIED identity. Destination is server configuration only.
 // No automatic mutation retry; the persisted Saga decides when the SAME key is safe.
 // Shared by the return and handover adapters (handover remaps the return wording).
-async function call(identity: UserIdentity, path: string, body?: unknown, key?: string): Promise<unknown> {
+async function call(identity: InternalIdentity, path: string, body?: unknown, key?: string): Promise<unknown> {
   let base: URL;
   const secret = process.env.INTERNAL_JWT_SECRET;
   try {
@@ -63,6 +64,13 @@ async function call(identity: UserIdentity, path: string, body?: unknown, key?: 
     if (error instanceof LoansError) throw error;
     throw uncertain();
   } finally { clearTimeout(timer); controller.abort(); }
+}
+
+export async function markEquipmentOverdue(loanId: string, itemId: string, labId: number, lease: string): Promise<void> {
+  const result = await call({ kind: "service", sub: "loans", role: "service", lab_id: null, rid: lease },
+    "/internal/overdue", { loanId, itemId, labId, lease });
+  if (result && typeof result === "object" && "changed" in result && result.changed === false) return;
+  if (!isEquipmentStatusChangeResult(result) || result.itemId !== itemId || result.status !== "overdue" || !result.changed) throw uncertain();
 }
 
 async function getItem(identity: UserIdentity, id: string, labId: number): Promise<ReturnEquipmentItem | null> {

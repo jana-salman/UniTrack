@@ -1,4 +1,5 @@
 import type { ReturnLoan } from "./types";
+import { isPastDue } from "../loans/due-time";
 
 export type ReturnStatus =
   | "available"
@@ -44,6 +45,6 @@ export function determineReturnOutcome(
 
   return {
     status,
-    isLate: returnTime > dueTime,
+    isLate: isPastDue(dueTime, returnTime),
   };
 }

@@ -1,6 +1,7 @@
 import "server-only";
 import type { OwnLoanRecord, StudentLoanStatus } from "@unitrack/contracts";
 import { getDatabasePool } from "../db";
+import { isPastDue } from "./due-time";
 
 type Row = Omit<OwnLoanRecord, "borrowed_at" | "due_date" | "returned_at" | "status"> & {
   borrowed_at: Date;
@@ -9,8 +10,8 @@ type Row = Omit<OwnLoanRecord, "borrowed_at" | "due_date" | "returned_at" | "sta
 };
 
 function loanStatus(dueDate: Date, returnedAt: Date | null, now: number): StudentLoanStatus {
-  if (returnedAt) return returnedAt > dueDate ? "returned_late" : "returned";
-  return now > dueDate.getTime() ? "overdue" : "active";
+  if (returnedAt) return isPastDue(dueDate.getTime(), returnedAt.getTime()) ? "returned_late" : "returned";
+  return isPastDue(dueDate.getTime(), now) ? "overdue" : "active";
 }
 
 export async function getOwnLoans(borrowerId: string, labId: number): Promise<OwnLoanRecord[]> {

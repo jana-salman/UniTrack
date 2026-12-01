@@ -15,10 +15,10 @@ function key(secret: string): Uint8Array {
 function identity(value: Record<string, unknown>): InternalIdentity {
   const { sub, role, lab_id, rid } = value;
   if (typeof sub !== "string" || !sub.trim() || sub !== sub.trim() || sub.length > 256 || !isRequestId(rid)) throw new InternalAuthError();
-  if (role === "service" && sub === "gateway" && lab_id === null) {
+  if (role === "service" && (sub === "gateway" || sub === "loans") && lab_id === null) {
     return { kind: "service", sub, role, lab_id, rid };
   }
-  if (sub !== "gateway" && isProfileRole(role) && typeof lab_id === "number" && Number.isSafeInteger(lab_id) && lab_id > 0) {
+  if (sub !== "gateway" && sub !== "loans" && isProfileRole(role) && typeof lab_id === "number" && Number.isSafeInteger(lab_id) && lab_id > 0) {
     return { kind: "user", sub, role, lab_id, rid };
   }
   throw new InternalAuthError();

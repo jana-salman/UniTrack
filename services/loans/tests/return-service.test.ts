@@ -42,6 +42,22 @@ it("saves a clean return after Equipment, with late information and atomic immut
   expect(calls[0]).toMatchObject({ status: "available", expectedStatus: ["checked_out"] });
   expect(db.sql.filter(q => q.text === "COMMIT")).toHaveLength(2);
 });
+it.each([
+  ["2001-01-01T00:00:00.000Z", false],
+  ["2001-01-01T00:00:00.001Z", true],
+] as const)("uses the accepted return instant %s even before reconciliation", async (instant, isLate) => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    vi.setSystemTime(new Date(instant));
+    db.state.loan.borrowed_at = new Date("2000-12-31T22:00:00Z");
+    db.state.loan.due_date = new Date("2001-01-01T02:00:00+02:00");
+    const result = await confirm();
+    expect(result).toMatchObject({ returnedAt: instant, isLate });
+    expect(db.state.loan.return_operation).toMatchObject({ state: "completed", result });
+  } finally {
+    vi.useRealTimers();
+  }
+});
 it("replays completed requests without further changes and rejects different inputs", async () => {
   const first = await confirm(); expect(await confirm()).toEqual(first); expect(calls).toHaveLength(1); expect(db.state.records).toHaveLength(1);
   await expect(confirm({ conditions: [{ kitComponentId: null, conditionStatus: "damaged" }] })).rejects.toMatchObject({ status: 409 });
