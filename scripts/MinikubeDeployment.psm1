@@ -9,7 +9,7 @@ function Write-Text($Path, $Content) {
 }
 
 function Invoke-Tool {
-    param($Tool, [string[]]$Arguments, $Action, [int]$Seconds = 30, [string]$InputText)
+    param($Tool, [string[]]$Arguments, $Action, [int]$Seconds = 30, [string]$InputText, [switch]$WebBuildProgress)
     # Quote argv for ProcessStartInfo on Windows PowerShell 5.1.
     $quoted = foreach ($argument in $Arguments) {
         '"' + (($argument -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"'
@@ -26,16 +26,37 @@ function Invoke-Tool {
     $process = [Diagnostics.Process]::Start($start)
     try {
         $stdout = $process.StandardOutput.ReadToEndAsync()
-        $stderr = $process.StandardError.ReadToEndAsync()
+        if (-not $WebBuildProgress) { $stderr = $process.StandardError.ReadToEndAsync() }
         if ($InputText) {
             $write = $process.StandardInput.WriteAsync($InputText)
             if (-not $write.Wait($Seconds * 1000)) { throw "$Action timed out." }
         }
         $process.StandardInput.Close()
-        if (-not $process.WaitForExit($Seconds * 1000)) { throw "$Action timed out." }
-        if ($process.ExitCode -ne 0) { throw "$Action failed (exit $($process.ExitCode))." }
-        if (-not $stdout.Wait(5000) -or -not $stderr.Wait(5000)) { throw "$Action output timed out." }
-        # Native output is never forwarded to the operator or report.
+        $remaining = $Seconds * 1000
+        $stage = ''
+        if ($WebBuildProgress) {
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $stage = 'Starting Docker build'
+            Write-Host "Hosted Web build: $stage"
+            while ($true) {
+                $remaining = [Math]::Max(0, $Seconds * 1000 - $clock.ElapsedMilliseconds)
+                if ($remaining -eq 0) { throw "$Action timed out after $Seconds seconds. Last stage: $stage." }
+                $line = $process.StandardError.ReadLineAsync()
+                if (-not $line.Wait($remaining)) { throw "$Action timed out after $Seconds seconds. Last stage: $stage." }
+                if ($null -eq $line.Result) { break }
+                # Print only fixed stage names. Native diagnostics can include configuration.
+                if ($line.Result -cmatch '^#\d+ (?:\[[^\]]+\] |[\d.]+\s+[^\w]*|)(load build context|RUN npm ci|RUN npm run build:packages|Creating an optimized production build|Running TypeScript|Collecting page data|Generating static pages|Finalizing page optimization|Collecting build traces|exporting to image)' -and
+                    $Matches[1] -cne $stage) {
+                    $stage = $Matches[1]
+                    Write-Host "Hosted Web build: $stage"
+                }
+            }
+            $remaining = [Math]::Max(0, $Seconds * 1000 - $clock.ElapsedMilliseconds)
+        }
+        $detail = if ($stage) { " Last stage: $stage." } else { '' }
+        if (-not $process.WaitForExit($remaining)) { throw "$Action timed out.$detail" }
+        if ($process.ExitCode -ne 0) { throw "$Action failed (exit $($process.ExitCode)).$detail" }
+        if (-not $stdout.Wait(5000) -or (-not $WebBuildProgress -and -not $stderr.Wait(5000))) { throw "$Action output timed out.$detail" }
         $stdout.Result.Trim()
     } finally {
         if (-not $process.HasExited) { $process.Kill() }
@@ -51,8 +72,8 @@ function Invoke-Node($Command, $Action, [int]$Seconds = 30) {
     Invoke-Tool minikube @('-p', 'minikube', 'ssh', '--', $Command) $Action $Seconds
 }
 
-function Invoke-Docker([string[]]$Arguments, $Action, [int]$Seconds = 30, [string]$InputText) {
-    Invoke-Tool docker (@('--context', $DockerContext) + $Arguments) $Action $Seconds $InputText
+function Invoke-Docker([string[]]$Arguments, $Action, [int]$Seconds = 30, [string]$InputText, [switch]$WebBuildProgress) {
+    Invoke-Tool docker (@('--context', $DockerContext) + $Arguments) $Action $Seconds $InputText -WebBuildProgress:$WebBuildProgress
 }
 
 function Read-Release($Path) {
@@ -476,12 +497,12 @@ function Build-Web($Revision, $Reference) {
     if ($Environment -eq 'Hosted') {
         $file = Join-Path $scratch 'Hosted-Web.Dockerfile'
         New-HostedWebRecipe $source $file
-        $recipe = @('--file', $file)
+        $recipe = @('--progress=plain', '--file', $file)
     }
     Invoke-Docker (@('build', '--platform', 'linux/amd64', '--target', 'web') + $recipe + @('--build-arg', 'NEXT_PUBLIC_SUPABASE_URL',
         '--build-arg', 'NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY', '--label', "org.opencontainers.image.source=https://github.com/$script:repository",
         '--label', "org.opencontainers.image.revision=$Revision", '--label', 'org.opencontainers.image.title=UniTrack web',
-        '--tag', $Reference, $source)) 'Build local Web image' 1200 | Out-Null
+        '--tag', $Reference, $source)) 'Build local Web image' 1200 -WebBuildProgress:($Environment -eq 'Hosted') | Out-Null
     $local = @(Invoke-Docker @('image', 'inspect', $Reference) 'Inspect local Web image' | ConvertFrom-Json)[0]
     Assert-ImageLabels $local.Config.Labels $Revision 'web'
     if ($local.Os -cne 'linux' -or $local.Architecture -cne 'amd64') { throw 'Unexpected Web image platform.' }

@@ -85,7 +85,7 @@ $failed = 0
     }
 
     function script:Invoke-Tool {
-        param($Tool, [string[]]$Arguments, $Action, [int]$Seconds = 30, [string]$InputText)
+        param($Tool, [string[]]$Arguments, $Action, [int]$Seconds = 30, [string]$InputText, [switch]$WebBuildProgress)
         $script:state.calls.Add("$Tool $($Arguments -join ' ')")
         if ($Tool -eq 'git' -and $Action -eq 'Read approved Web Auth template') {
             return 'NEXT_PUBLIC_SUPABASE_URL=https://abcdefghijklmnopqrst.supabase.co'
@@ -123,6 +123,9 @@ $failed = 0
                     $script:state.web = $Arguments[-2]
                     $recipe = [array]::IndexOf($Arguments, '--file')
                     if ($recipe -ge 0) {
+                        if (-not $WebBuildProgress -or $Arguments -cnotcontains '--progress=plain') {
+                            throw 'The hosted Web build must report safe plain progress.'
+                        }
                         $original = Get-Content -LiteralPath (Join-Path $Arguments[-1] 'Dockerfile') -Raw
                         $modified = Get-Content -LiteralPath $Arguments[$recipe + 1] -Raw
                         if ($modified -cne $original.Replace('    fi && npm run build --workspace=@unitrack/web', '    fi && npm run build --workspace=@unitrack/web -- --webpack')) {
@@ -395,6 +398,18 @@ function New-HostedParameters {
 }
 
 try {
+    Run-Test 'hosted Web progress reports only known stages and includes the last stage in failures' {
+        $output = & $module {
+            $fixture = "console.error('#5 [dependencies 9/9] RUN npm ci private-fixture'); console.error('#10 8.4   Running TypeScript ...'); console.error('private-fixture'); process.exitCode = 7"
+            try { & $script:realTool node @('-e', $fixture) 'Build local Web image' 10 -WebBuildProgress }
+            catch { $_.Exception.Message }
+        } 6>&1
+        $message = $output -join "`n"
+        Assert-True ($message -cmatch 'Hosted Web build: RUN npm ci' -and
+            $message -cmatch 'Hosted Web build: Running TypeScript' -and
+            $message -cmatch 'failed \(exit 7\). Last stage: Running TypeScript\.' -and
+            $message -cnotmatch 'private-fixture') 'Expected safe Web progress and exit diagnostics.'
+    }
     Run-Test 'hosted bootstrap dry run scopes Kubernetes and performs no image or API writes' {
         $params = New-HostedParameters
         $output = Invoke-UniTrackDeployment @params -HostedBootstrap 6>&1 | Out-String
