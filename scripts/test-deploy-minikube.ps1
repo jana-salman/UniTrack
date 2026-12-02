@@ -103,6 +103,12 @@ $failed = 0
                 'buildx' {
                     if ($script:state.noRegistry) { throw 'GHCR tag metadata unavailable.' }
                     $name = [regex]::Match($reference, 'unitrack-(users|equipment|loans)').Groups[1].Value
+                    if ($argsWithoutContext -contains '--raw') {
+                        return (Json @{
+                            mediaType = 'application/vnd.docker.distribution.manifest.v2+json'
+                            config = @{ digest = (Runtime $reference).id }
+                        })
+                    }
                     if ($argsWithoutContext[-2] -eq '{{.Manifest.Digest}}') {
                         if ($script:state.registryMismatch) { return ('sha256:' + ('0' * 64)) }
                         return ($script:approved.images.$name -split '@')[1]
@@ -113,7 +119,19 @@ $failed = 0
                 }
                 'pull' { return '' }
                 'run' { if ($InputText -notmatch 'process.getuid') { throw 'Offline verifier missing.' }; return '' }
-                'build' { $script:state.web = $Arguments[-2]; return '' }
+                'build' {
+                    $script:state.web = $Arguments[-2]
+                    $recipe = [array]::IndexOf($Arguments, '--file')
+                    if ($recipe -ge 0) {
+                        $original = Get-Content -LiteralPath (Join-Path $Arguments[-1] 'Dockerfile') -Raw
+                        $modified = Get-Content -LiteralPath $Arguments[$recipe + 1] -Raw
+                        if ($modified -cne $original.Replace('    fi && npm run build --workspace=@unitrack/web', '    fi && npm run build --workspace=@unitrack/web -- --webpack')) {
+                            throw 'Unexpected change to the approved hosted Web recipe.'
+                        }
+                        $script:state.webpackRecipe = $true
+                    }
+                    return ''
+                }
                 'image' {
                     if ($argsWithoutContext[1] -eq 'save') { $script:state.saved = $reference; return '' }
                     $name = [regex]::Match($reference, 'unitrack-(users|equipment|loans|web)').Groups[1].Value
@@ -410,6 +428,23 @@ try {
         $root = Join-Path $testRoot 'hosted-rollback'
         Expect-Error { Invoke-UniTrackDeployment @params -Apply -ReportRoot $root } 'rolled-back'
         Assert-True ((Get-Report $root).rollback.users.image -ceq 'unitrack-users:previous') 'Hosted rollback was not verified.'
+    }
+    Run-Test 'hosted update reuses verified backend images and compiles Web in production mode with Webpack' {
+        $params = New-HostedParameters
+        Configure { $script:state.answer = 'DEPLOY minikube/unitrack-hosted' }
+        $root = Join-Path $testRoot 'hosted-cache'
+        Invoke-UniTrackDeployment @params -Apply -ReportRoot $root
+        $state = Get-State
+        Assert-True ((Get-Report $root).status -ceq 'deployed' -and $state.webpackRecipe) 'Hosted Web production recipe was not used.'
+        Assert-True (-not ($state.calls -match '^docker .* pull |images import')) 'Loaded backends were imported again.'
+        Assert-True (@($state.calls | Where-Object { $_ -match 'imagetools inspect --raw ' }).Count -eq 3) 'Loaded backend configs were not compared with pinned manifests.'
+    }
+    Run-Test 'hosted update rejects a cached backend with the wrong config before any Deployment patch' {
+        $params = New-HostedParameters
+        Configure { $script:state.answer = 'DEPLOY minikube/unitrack-hosted'; $script:state.configMismatch = 'equipment' }
+        $root = Join-Path $testRoot 'hosted-cache-mismatch'
+        Expect-Error { Invoke-UniTrackDeployment @params -Apply -ReportRoot $root } 'failed-before-patch'
+        Assert-True ((Get-State).writes.Count -eq 0 -and (Get-Report $root).failure -match 'Loaded equipment image config differs') 'Mismatched cached backend was accepted.'
     }
     Run-Test 'wrong hosted project and local-web/hosted-auth mixtures are rejected before Auth probe' {
         $params = New-HostedParameters

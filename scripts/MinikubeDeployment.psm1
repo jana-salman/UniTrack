@@ -443,16 +443,45 @@ function Import-Backend($Name, $Reference, $Revision) {
     }
 }
 
+function Get-LoadedBackend($Name, $Reference) {
+    try { $runtime = Get-RuntimeImage $Reference }
+    catch { return }
+    $manifest = Invoke-Docker @('buildx', 'imagetools', 'inspect', '--raw', $Reference) "Read approved $Name manifest" | ConvertFrom-Json
+    if ($manifest.mediaType -cnotin @('application/vnd.oci.image.manifest.v1+json', 'application/vnd.docker.distribution.manifest.v2+json')) {
+        return # Use the existing archive checks to resolve a platform in an index.
+    }
+    if ([string]$manifest.config.digest -cnotmatch '^sha256:[a-f0-9]{64}$' -or $runtime.id -cne $manifest.config.digest) {
+        throw "Loaded $Name image config differs from the approved manifest."
+    }
+    return $runtime
+}
+
+function New-HostedWebRecipe($Source, $Destination) {
+    $dockerfile = Get-Content -LiteralPath (Join-Path $Source 'Dockerfile') -Raw
+    $command = '    fi && npm run build --workspace=@unitrack/web'
+    if ([regex]::Matches($dockerfile, '(?m)^' + [regex]::Escape($command) + '\r?$').Count -ne 1) {
+        throw 'The approved Web build command could not be selected uniquely.'
+    }
+    # Compile the approved source in production mode using the supported Webpack CLI.
+    Write-Text $Destination ($dockerfile.Replace($command, "$command -- --webpack"))
+}
+
 function Build-Web($Revision, $Reference) {
     $archive = Join-Path $scratch 'source.tar'
     $source = Join-Path $scratch 'source'
     New-Item -ItemType Directory $source | Out-Null
     Invoke-Tool git @('archive', '--format=tar', "--output=$archive", $Revision) 'Export approved Web source' 120 | Out-Null
     Invoke-Tool tar @('-xf', $archive, '-C', $source) 'Extract approved Web source' 120 | Out-Null
-    Invoke-Docker @('build', '--platform', 'linux/amd64', '--target', 'web', '--build-arg', 'NEXT_PUBLIC_SUPABASE_URL',
+    $recipe = @()
+    if ($Environment -eq 'Hosted') {
+        $file = Join-Path $scratch 'Hosted-Web.Dockerfile'
+        New-HostedWebRecipe $source $file
+        $recipe = @('--file', $file)
+    }
+    Invoke-Docker (@('build', '--platform', 'linux/amd64', '--target', 'web') + $recipe + @('--build-arg', 'NEXT_PUBLIC_SUPABASE_URL',
         '--build-arg', 'NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY', '--label', "org.opencontainers.image.source=https://github.com/$script:repository",
         '--label', "org.opencontainers.image.revision=$Revision", '--label', 'org.opencontainers.image.title=UniTrack web',
-        '--tag', $Reference, $source) 'Build local Web image' 1200 | Out-Null
+        '--tag', $Reference, $source)) 'Build local Web image' 1200 | Out-Null
     $local = @(Invoke-Docker @('image', 'inspect', $Reference) 'Inspect local Web image' | ConvertFrom-Json)[0]
     Assert-ImageLabels $local.Config.Labels $Revision 'web'
     if ($local.Os -cne 'linux' -or $local.Architecture -cne 'amd64') { throw 'Unexpected Web image platform.' }
@@ -667,7 +696,9 @@ function Invoke-UniTrackDeployment {
             $loaded = @{}
             foreach ($name in @('users', 'equipment', 'loans')) {
                 $stage = "$name preload"
-                $loaded[$name] = Import-Backend $name $images[$name] $release.revision
+                if ($Environment -eq 'Hosted') { $loaded[$name] = Get-LoadedBackend $name $images[$name] }
+                if ($loaded[$name]) { Write-Host "Reusing verified $name image in Minikube." }
+                else { $loaded[$name] = Import-Backend $name $images[$name] $release.revision }
             }
             $stage = 'Web build and preload'
             $loaded.web = Build-Web $release.revision $images.web
