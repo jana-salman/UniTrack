@@ -3,9 +3,7 @@
 // unitrack_equipment_service, after migrations 003-006 and the S2-09 migration.
 // All rows below are synthetic and created by this file.
 //
-// "cancelUnderContract" below is likewise a reference sketch of the PROPOSED
-// coordination contract, not LJ's implementation.
-import { Pool, type PoolClient } from "pg";
+import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { isEligibleBorrower, type UserIdentity } from "@unitrack/contracts";
 import { EquipmentStatusConflictError, IdempotencyKeyConflictError, updateEquipmentStatus } from "../../equipment/lib/equipment-status-transaction";
@@ -27,6 +25,8 @@ import { getHandoverDetails } from "../lib/handover/queries";
 import { LoansError } from "../lib/errors";
 import { inspection, resolveInspection } from "../lib/returns/resolve-inspection";
 import { confirmReturn } from "../lib/returns/service";
+import { cancelReservation } from "../lib/reservations/cancel";
+vi.mock("../lib/equipment-http", () => ({ releaseReservedEquipment: vi.fn() }));
 
 const expectedDatabaseUrl = "postgresql://unitrack_local_test:local_test_only@127.0.0.1:55433/unitrack_test";
 const configuredDatabaseUrl = process.env.UNITRACK_TEST_DATABASE_URL;
@@ -123,27 +123,14 @@ const grantReservationStatus = () => admin.query("GRANT UPDATE (status) ON publi
 const revokeReservationStatus = () => admin.query("REVOKE UPDATE (status) ON public.reservations FROM unitrack_loans_service");
 const reservationRow = async (reservation: string) => (await admin.query<{ status: string; state: string | null }>(
   "select status, handover_operation ->> 'state' as state from public.reservations where id = $1", [reservation])).rows[0];
-/**
- * REFERENCE SKETCH of the PROPOSED cancellation contract (docs/handover-s2-09.md),
- * run as the restricted Loans role with the S2-01 permission installed. Not LJ's code.
- * Same lock order as handover: item lock, then reservation row; cancel only a
- * confirmed reservation with no loan and no unfinished/completed handover.
- */
-async function cancelUnderContract(reservation: string): Promise<"cancelled" | "blocked"> {
-  const client: PoolClient = await loansPool.connect();
+async function cancelDuringHandover(reservation: string): Promise<"cancelled" | "blocked"> {
   try {
-    await client.query("BEGIN");
-    const { item_id } = (await client.query("select item_id from public.reservations where id = $1", [reservation])).rows[0];
-    await client.query("select pg_advisory_xact_lock(hashtextextended('loans:item:' || $1::uuid::text, 0))", [item_id]);
-    const row = (await client.query<{ status: string; state: string | null; item_id: string }>(
-      "select status, item_id, handover_operation ->> 'state' as state from public.reservations where id = $1 for update", [reservation])).rows[0];
-    const loan = (await client.query("select 1 from public.loans where reservation_id = $1", [reservation])).rows.length > 0;
-    if (row.item_id !== item_id || row.status !== "confirmed" || loan || (row.state !== null && row.state !== "compensated")) { await client.query("ROLLBACK"); return "blocked"; }
-    await client.query("update public.reservations set status = 'cancelled' where id = $1", [reservation]);
-    await client.query("COMMIT");
-    return "cancelled";
-  } catch (error) { await client.query("ROLLBACK"); throw error; }
-  finally { client.release(); }
+    const outcome = await cancelReservation(reservation, { ...actor, sub: borrowerId, role: "student" });
+    return outcome.status;
+  } catch (error) {
+    if (error instanceof LoansError && error.code === "reservation_not_cancellable") return "blocked";
+    throw error;
+  }
 }
 /** A destroyed connection releases its session lock asynchronously; wait for it. */
 async function advisoryLocksReleased() {
@@ -470,8 +457,8 @@ localDescribe("C430PRJCT-40 handover on disposable PostgreSQL", () => {
     const plan = (await admin.query("select handover_operation as op from public.reservations where id = $1", [reservations.interrupted])).rows[0].op;
     expect(plan).toMatchObject({ state: "applied", actor: assistantId });
     expect(plan.conditions).toHaveLength(6);
-    // Unfinished ('applied') handover: cancellation is blocked (proposed contract sketch).
-    expect(await cancelUnderContract(reservations.interrupted)).toBe("blocked");
+    // Unfinished ('applied') handover: cancellation is blocked.
+    expect(await cancelDuringHandover(reservations.interrupted)).toBe("blocked");
     expect(await reservationRow(reservations.interrupted)).toEqual({ status: "confirmed", state: "applied" });
     const result = await recoverHandover(reservations.interrupted, otherAssistant, ports);
     expect(await reservationRow(reservations.interrupted)).toEqual({ status: "fulfilled", state: "completed" });
@@ -584,7 +571,7 @@ localDescribe("C430PRJCT-40 handover on disposable PostgreSQL", () => {
     const history = await admin.query<{ new_status: string; request_key: string }>("select new_status, request_key from public.equipment_status_history where item_id = $1 order by id", [item]);
     expect(history.rows.map(r => r.new_status)).toEqual(["checked_out", "reserved"]);
     // Only a CONFIRMED rollback ('compensated') releases the cancellation restriction.
-    expect(await cancelUnderContract(reservation)).toBe("cancelled");
+    expect(await cancelDuringHandover(reservation)).toBe("cancelled");
     expect((await reservationRow(reservation)).status).toBe("cancelled");
   });
 
@@ -607,7 +594,7 @@ localDescribe("C430PRJCT-40 handover on disposable PostgreSQL", () => {
     expect((await admin.query("select count(*)::int as n from public.condition_records where item_id = $1", [item])).rows[0].n).toBe(0);
     expect(await itemStatus(item)).toBe("checked_out");
     // Uncertain/unfinished: cancellation stays blocked (no timeout releases it).
-    expect(await cancelUnderContract(reservation)).toBe("blocked");
+    expect(await cancelDuringHandover(reservation)).toBe("blocked");
     await advisoryLocksReleased();
     const result = await recoverHandover(reservation, actor, ports);
     expect(await reservationRow(reservation)).toEqual({ status: "fulfilled", state: "completed" });
@@ -615,7 +602,7 @@ localDescribe("C430PRJCT-40 handover on disposable PostgreSQL", () => {
     expect(await pickupFor(result.loanId)).toHaveLength(6);
     expect((await admin.query("select count(*)::int as n from public.equipment_status_history where item_id = $1", [item])).rows[0].n).toBe(1);
     // Fulfilled reservations cannot be cancelled.
-    expect(await cancelUnderContract(reservation)).toBe("blocked");
+    expect(await cancelDuringHandover(reservation)).toBe("blocked");
   });
 
   it("without the S2-01 status permission (S2-09 migration alone): 503 before any plan or Equipment change", async () => {
@@ -645,13 +632,13 @@ localDescribe("C430PRJCT-40 handover on disposable PostgreSQL", () => {
     expect(await reservationRow(reservations.itemLock)).toEqual({ status: "fulfilled", state: "completed" });
   });
 
-  it("proposed cancellation contract (reference sketch): blocked while a handover is planned, blocked once fulfilled", async () => {
+  it("cancellation is blocked during handover and after fulfillment", async () => {
     const item = items.cancelContract, reservation = reservations.cancelContract;
     let during: string | undefined;
-    hooks.afterApply = async () => { during = await cancelUnderContract(reservation); };
+    hooks.afterApply = async () => { during = await cancelDuringHandover(reservation); };
     await submit(reservation, { studentConfirmed: true, conditions: kitChecklist(item) });
     expect(during).toBe("blocked");
     expect(await reservationRow(reservation)).toEqual({ status: "fulfilled", state: "completed" });
-    expect(await cancelUnderContract(reservation)).toBe("blocked");
+    expect(await cancelDuringHandover(reservation)).toBe("blocked");
   });
 });

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { verifyInternalToken } from "@unitrack/internal-auth";
 import { AuthorizationError } from "@/lib/auth/errors";
 import { GET } from "@/app/api/reservations/route";
+import { POST as cancel } from "@/app/api/reservations/[reservationId]/cancel/route";
 
 const { profile } = vi.hoisted(() => ({ profile: vi.fn() }));
 vi.mock("server-only", () => ({}));
@@ -82,5 +83,36 @@ it("rejects a Lab Assistant before forwarding", async () => {
   vi.stubGlobal("fetch", upstream);
   profile.mockResolvedValue({ id: other, role: "lab_assistant", lab_id: 7 });
   expect((await GET(request())).status).toBe(403);
+  expect(upstream).not.toHaveBeenCalled();
+});
+
+const cancelRequest = (origin = "http://web.test", reservationId = reservation.id) =>
+  cancel(new Request("http://web.test/api/reservations/" + reservation.id + "/cancel", {
+    method: "POST", headers: { Origin: origin }, body: JSON.stringify({ borrowerId: other, labId: 99 }),
+  }), { params: Promise.resolve({ reservationId }) });
+
+it("forwards cancellation with only the session identity and returns the approved receipt", async () => {
+  vi.stubGlobal("fetch", vi.fn(async (url: URL, init: RequestInit) => {
+    const token = new Headers(init.headers).get("Authorization")?.replace(/^Bearer /, "");
+    expect(await verifyInternalToken(token, secret)).toMatchObject({ sub: student, role: "student", lab_id: 7 });
+    expect(url.pathname).toBe(`/reservations/${reservation.id}/cancel`);
+    expect(init.method).toBe("POST");
+    expect(init.body).toBeUndefined();
+    return Response.json({ id: reservation.id, status: "cancelled", internal: "hidden" });
+  }));
+  const response = await cancelRequest();
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ id: reservation.id, status: "cancelled" });
+});
+
+it("rejects cross-origin writes, malformed IDs, staff and anonymous users before forwarding", async () => {
+  const upstream = vi.fn();
+  vi.stubGlobal("fetch", upstream);
+  expect((await cancelRequest("http://other.test")).status).toBe(403);
+  expect((await cancelRequest("http://web.test", "../pickup")).status).toBe(400);
+  profile.mockResolvedValue({ id: other, role: "lab_assistant", lab_id: 7 });
+  expect((await cancelRequest()).status).toBe(403);
+  profile.mockRejectedValue(new AuthorizationError(401, "unauthenticated", "Sign in is required."));
+  expect((await cancelRequest()).status).toBe(401);
   expect(upstream).not.toHaveBeenCalled();
 });
