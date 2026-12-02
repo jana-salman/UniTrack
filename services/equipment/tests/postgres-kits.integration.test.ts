@@ -8,7 +8,7 @@ vi.mock("../lib/db", () => ({ getDatabasePool: () => {
   if (!state.pool) throw new Error("Disposable kit integration pool is not ready");
   return state.pool;
 } }));
-import { addKitComponent, createKit, getKit, removeKitComponent, updateKit } from "../lib/kit-queries";
+import { addKitComponent, createKit, getKit, listKits, removeKitComponent, updateKit } from "../lib/kit-queries";
 
 const expectedUrl = "postgresql://unitrack_local_test:local_test_only@127.0.0.1:" + Number(process.env.UNITRACK_LOCAL_TEST_PORT ?? "55433") + "/unitrack_test";
 const configuredUrl = process.env.UNITRACK_TEST_DATABASE_URL;
@@ -62,6 +62,21 @@ localDescribe("kit persistence and component integrity on disposable PostgreSQL"
     kitIds.push(kit!.id);
     expect(kit!.components).toHaveLength(1);
     expect(kit!.components[0]).toMatchObject({ tracked_item_id: componentOne, tracked_asset_code: "LOCAL-KIT-ITEM-A", is_active: true });
+  });
+
+  it("lists tracked components and returns an empty array for a kit without components", async () => {
+    const actor = "00000000-0000-4000-8000-000000000001";
+    const kit = await createKit(createInput("LOCAL-KIT-LIST"), actor, [componentOne]);
+    kitIds.push(kit!.id);
+    const empty = await createKit(createInput("LOCAL-KIT-EMPTY"), actor, []);
+    kitIds.push(empty!.id);
+    expect(await listKits(labId)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: kit!.id, serial_number: null, components: [
+        expect.objectContaining({ tracked_item_id: componentOne, tracked_asset_code: "LOCAL-KIT-ITEM-A", is_active: true }),
+      ] }),
+      expect.objectContaining({ id: empty!.id, components: [] }),
+    ]));
+    expect(await listKits(9999)).toEqual([]);
   });
 
   it("edits kit details and supports adding, viewing and removing components later", async () => {
