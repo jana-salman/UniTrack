@@ -4,7 +4,7 @@ Each teammate runs UniTrack on their own Minikube profile and connects to the ap
 
 ## Update an existing installation
 
-1. Preserve your working changes. After the release configuration PR is merged, switch to `main` when safe and run `git pull --ff-only origin main`.
+1. Preserve your working changes. Switch to `main` when safe and run `git pull --ff-only origin main` to get the merged startup fixes. The launcher still runs the approved application revision in the release record, which can be older than your checkout.
 2. Coordinate your first Sprint 3 startup with the database owner. Starting or resuming hosted Loans runs an overdue sweep immediately and every minute. It can mark eligible checked-out equipment as overdue and record the status change in the shared database.
 3. Start Docker Desktop. Open elevated PowerShell as the same Windows user and run the startup command below.
 4. If an update is needed, confirm the hosted prerequisites. The launcher reuses the existing namespace, Secrets, CA, and valid Loans evidence. It takes the publishable key from an environment already configured for the approved hosted project or prompts for it privately to build Web.
@@ -16,7 +16,7 @@ If the upgrade fails after an image changes, the deployer attempts to restore th
 
 ## First launch
 
-1. On an x64 Windows laptop, start Docker Desktop with its WSL 2 Linux engine and containerd image store. Put Git, Node.js, `kubectl`, and Minikube on PATH. The Windows system drive and the drive containing Docker Desktop's `docker_data.vhdx` must be fully encrypted with BitLocker Protection On.
+1. On an x64 Windows laptop, start Docker Desktop with its WSL 2 Linux engine and containerd image store. Put Git, Node.js, `kubectl`, Minikube, `curl.exe`, and `tar` on PATH. The Windows system drive and the drive containing Docker Desktop's `docker_data.vhdx` must be fully encrypted with BitLocker Protection On.
 2. From the UniTrack checkout, open elevated PowerShell as the same Windows user who runs Docker Desktop. Turn off transcription. Make sure your local `origin/main` contains the approved source revision. Use `kubectl config use-context minikube` if a different context is selected. The launcher starts the profile when needed and preserves a different current context.
 3. Run the startup command below. For missing configuration, type `PROVISION minikube/unitrack-hosted` after owner approval. Select the approved `prod-ca-2021.crt` and enter the requested **raw runtime passwords** at the hidden prompts. The launcher reuses existing Secrets and generates a separate internal JWT secret if needed. Keep credentials in the approved vault and out of chat, files, Git, and command arguments.
 4. Confirm **Session pooler** on port 5432 in the original Supabase project's Connect panel, then confirm it in the launcher. The launcher runs the reviewed read-only Loans probe twice with TLS hostname verification and the password from this laptop's actual Loans Secret. It stores only metadata binding the evidence to this namespace and the Secret and CA versions. Changes to that binding require fresh evidence.
@@ -36,11 +36,19 @@ Close the launcher-owned port-forward with the command below. Hosted Pods, Minik
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-unitrack.ps1 -Stop
 ~~~
 
-If localhost:4301 stops responding while Minikube and hosted Web are running, restore the forward from the repository root. This checks the existing target and verifies HTTP access without running a release update. The launcher saves forwarding errors to `%LOCALAPPDATA%\UniTrack\startup\port-forward.stderr.log`.
+If localhost:4301 stops responding while Minikube and hosted Web are running, use `-ForwardOnly` from the repository root with the `minikube` context selected. This checks the existing `unitrack-hosted` target and restores localhost access without building images, updating workloads, or running the GitHub release preflight. The launcher saves forwarding errors to `%LOCALAPPDATA%\UniTrack\startup\port-forward.stderr.log`.
 
 ~~~powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-unitrack.ps1 -ForwardOnly
 ~~~
+
+## Hosted Web build stalls during optimization
+
+On the affected Windows laptop, BuildKit reused an npm layer after npm skipped the locked `@tailwindcss/oxide-linux-x64-gnu` optional dependency. At `Creating an optimized production build`, Tailwind 4.3.4 fell back to its WebAssembly loader. The live compiler stack confirmed it was stuck in the [Tailwind WASI initialization bug](https://github.com/tailwindlabs/tailwindcss/pull/20667), using one CPU core until the build was stopped. The failed attempt ended before any Deployment was updated.
+
+The launcher now generates a hosted Web recipe that runs `npm ci --include=optional` and loads the locked native binary before starting Next.js. The changed install command refreshes the stale dependency layer. If the native package is still missing or cannot load, the build fails during dependency installation. The approved source revision and lockfile are unchanged. The successful retry compiled Web and finished the Docker build in about four minutes, including the fresh npm install.
+
+If a build was started with an older launcher, let that attempt exit before retrying with the updated script. If all four workloads are already Ready and only browser access needs recovery, use `-ForwardOnly`.
 
 ## GitHub API rate limits
 
