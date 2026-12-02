@@ -29,11 +29,11 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllEnvs());
 
 it("selects only the signed Student's reservations in their signed lab", async () => {
-  const data = [fixture, { ...fixture, id: "other-student", borrower_id: other }, { ...fixture, id: "other-lab", lab_id: 99 }];
+  const data = [{ ...fixture, status: "confirmed", blocked: true }, { ...fixture, id: "other-student", borrower_id: other }, { ...fixture, id: "other-lab", lab_id: 99 }];
   query.mockImplementation(async (sql: string, [borrower, lab]: [string, number]) => {
     expect(sql).toMatch(/WHERE borrower_id = \$1 AND lab_id = \$2/);
     expect(sql).toMatch(/ORDER BY start_at DESC, id/);
-    expect(sql).not.toContain("handover_operation");
+    expect(sql).toContain("AS blocked");
     return { rows: data.filter(row => row.borrower_id === borrower && row.lab_id === lab) };
   });
   const response = await GET(await request(actor));
@@ -41,7 +41,9 @@ it("selects only the signed Student's reservations in their signed lab", async (
   expect(response.headers.get("Cache-Control")).toBe("private, no-store");
   expect(response.headers.get("X-Request-Id")).toBe(actor.rid);
   expect(query).toHaveBeenCalledExactlyOnceWith(expect.any(String), [actor.sub, actor.lab_id]);
-  expect(await response.json()).toEqual([{ ...fixture, start_at: fixture.start_at.toISOString(), end_at: fixture.end_at.toISOString() }]);
+  expect(await response.json()).toEqual([{
+    ...fixture, status: "confirmed", canCancel: false, start_at: fixture.start_at.toISOString(), end_at: fixture.end_at.toISOString(),
+  }]);
 });
 
 it("returns an empty list for a Student with no matching reservations", async () => {

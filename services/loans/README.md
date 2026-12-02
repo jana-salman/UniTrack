@@ -6,7 +6,7 @@ Equipment tables directly. Reservation eligibility and kit contents come from
 the Equipment service over signed HTTP. The web gateway aggregates borrower
 and equipment labels through their owning services.
 
-Reservation creation, handover, and any future cancellation or expiry writer
+Reservation creation, handover, cancellation, and any future expiry writer
 share the transaction-scoped per-item advisory lock:
 `pg_advisory_xact_lock(hashtextextended('loans:item:' || item_id::text, 0))`.
 For an existing reservation update, read `item_id`, acquire that item lock,
@@ -16,8 +16,7 @@ lock the kit and tracked components in the canonical sorted item-ID order used
 by the reservation service. PostgreSQL exclusion constraints remain the final
 overlap guard.
 
-There is currently no production cancellation or expiry writer; both are
-deferred. The database blocks reservation status changes during unfinished
+The database blocks reservation status changes during unfinished
 handovers and makes fulfilled reservations terminal. Do not add a status writer
 without using the shared lock protocol above.
 

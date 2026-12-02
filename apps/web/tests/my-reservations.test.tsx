@@ -57,3 +57,54 @@ it("shows an error if the reservation request fails", async () => {
   await render(Response.json({ error: "Service unavailable" }, { status: 503 }));
   expect(host.querySelector('[role="alert"]')?.textContent).toBe("Reservations are temporarily unavailable. Please try again later.");
 });
+
+const eligible = {
+  id: "11111111-1111-4111-8111-111111111111", item_id: item,
+  itemName: "Test camera", start_at: start, end_at: end, status: "confirmed",
+};
+
+it("offers cancellation only on eligible rows and does not submit after dismissal", async () => {
+  const confirm = vi.fn(() => false);
+  vi.stubGlobal("confirm", confirm);
+  await render(Response.json([eligible, {
+    ...eligible, id: "11111111-1111-4111-8111-111111111112", canCancel: false,
+  }]));
+  expect(host.querySelectorAll("button")).toHaveLength(1);
+  await act(async () => host.querySelector("button")!.click());
+  expect(confirm).toHaveBeenCalledWith(expect.stringContaining("Test camera"));
+  expect(fetch).toHaveBeenCalledOnce();
+});
+
+it("suppresses duplicate submissions, confirms success, and refreshes the list", async () => {
+  vi.stubGlobal("confirm", vi.fn(() => true));
+  let complete!: (response: Response) => void;
+  const request = vi.fn()
+    .mockResolvedValueOnce(Response.json([eligible]))
+    .mockReturnValueOnce(new Promise<Response>(resolve => { complete = resolve; }))
+    .mockResolvedValueOnce(Response.json([{ ...eligible, status: "cancelled" }]));
+  vi.stubGlobal("fetch", request);
+  await act(async () => root.render(<MyReservations />));
+  const button = host.querySelector("button")!;
+  await act(async () => { button.click(); button.click(); });
+  expect(button.disabled).toBe(true);
+  expect(button.textContent).toMatch(/Cancelling/);
+  expect(request).toHaveBeenCalledTimes(2);
+  expect(request).toHaveBeenNthCalledWith(2, `/api/reservations/${eligible.id}/cancel`, { method: "POST" });
+  await act(async () => complete(Response.json({ id: eligible.id, status: "cancelled" })));
+  expect(host.querySelector("li span")?.textContent).toBe("Cancelled");
+  expect(host.querySelector('[role="status"]')?.textContent).toBe("Reservation cancelled.");
+  expect(host.querySelector("button")).toBeNull();
+  expect(request).toHaveBeenNthCalledWith(3, "/api/reservations", expect.objectContaining({ cache: "no-store" }));
+});
+
+it("shows a server refusal and allows another attempt", async () => {
+  vi.stubGlobal("confirm", vi.fn(() => true));
+  const request = vi.fn().mockResolvedValueOnce(Response.json([eligible]))
+    .mockResolvedValueOnce(Response.json({ error: "Pickup has started." }, { status: 409 }));
+  vi.stubGlobal("fetch", request);
+  await act(async () => root.render(<MyReservations />));
+  await act(async () => host.querySelector("button")!.click());
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe("Pickup has started.");
+  expect(host.querySelector("button")?.disabled).toBe(false);
+  expect(host.querySelector("li span")?.textContent).toBe("Confirmed");
+});

@@ -37,6 +37,7 @@ type ReservationSummary = {
 export interface ReservationRecord extends ReservationSummary {
   borrower_id: string;
   lab_id: number;
+  canCancel?: boolean;
 }
 
 export interface Reservation extends ReservationRecord {
@@ -45,6 +46,7 @@ export interface Reservation extends ReservationRecord {
 
 export interface StudentReservation extends ReservationSummary {
   itemName: string | null;
+  canCancel?: boolean;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -88,15 +90,25 @@ function isReservationSummary(value: unknown): value is ReservationSummary & Rec
 export function isReservationRecord(value: unknown): value is ReservationRecord {
   return isReservationSummary(value)
     && typeof value.borrower_id === "string" && UUID.test(value.borrower_id)
-    && typeof value.lab_id === "number" && Number.isSafeInteger(value.lab_id) && value.lab_id > 0;
+    && typeof value.lab_id === "number" && Number.isSafeInteger(value.lab_id) && value.lab_id > 0
+    && (value.canCancel === undefined || typeof value.canCancel === "boolean");
 }
+
+export function isReservationCancellation(value: unknown): value is { id: string; status: "cancelled" } {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const result = value as Record<string, unknown>;
+  return typeof result.id === "string" && UUID.test(result.id) && result.status === "cancelled";
+}
+
+export const reservationReleaseLeaseKey = (lease: string) => "loans:reservation-release:" + lease;
 
 export function isReservation(value: unknown): value is Reservation {
   return isReservationRecord(value) && value.status === "confirmed";
 }
 
 export function isStudentReservation(value: unknown): value is StudentReservation {
-  return isReservationSummary(value) && (typeof value.itemName === "string" || value.itemName === null);
+  return isReservationSummary(value) && (typeof value.itemName === "string" || value.itemName === null)
+    && (value.canCancel === undefined || typeof value.canCancel === "boolean");
 }
 
 export function isLoanDueDate(value: unknown): value is LoanDueDate {
@@ -138,7 +150,10 @@ export const LOANS_ERROR_CONTRACT = {
     "Loans requires a direct or session-pooled database connection and explicit session-affinity acknowledgement.",
     "Loans is unavailable. Verify the return state before retrying.",
     "Invalid item IDs. Maximum batch size is 100.",
+    "Only confirmed reservations awaiting pickup can be cancelled.",
+    "Equipment is being returned. Try cancelling again after the return finishes.",
+    "Reservation was cancelled. Retry to finish updating equipment availability.",
     ...HANDOVER_ERROR_MESSAGES,
   ],
-  codes: ["unauthenticated", "forbidden", "invalid_loan", "loan_not_found", "invalid_return", "equipment_missing", "return_conflict", "equipment_rejected", "return_state_uncertain", "return_rolled_back", "loans_configuration", "loans_unavailable", "invalid_items", "invalid_reservation", "restricted_equipment", "incorrect_lab", "equipment_unavailable", "reservation_conflict", "reservation_equipment_unavailable", "reservation_unavailable", ...HANDOVER_ERROR_CODES],
+  codes: ["unauthenticated", "forbidden", "invalid_loan", "loan_not_found", "invalid_return", "equipment_missing", "return_conflict", "equipment_rejected", "return_state_uncertain", "return_rolled_back", "loans_configuration", "loans_unavailable", "invalid_items", "invalid_reservation", "restricted_equipment", "incorrect_lab", "equipment_unavailable", "reservation_conflict", "reservation_equipment_unavailable", "reservation_unavailable", "reservation_not_cancellable", "reservation_return_in_progress", "reservation_release_pending", ...HANDOVER_ERROR_CODES],
 } as const;
