@@ -520,6 +520,16 @@ function Get-LoadedBackend($Name, $Reference) {
 
 function New-HostedWebRecipe($Source, $Destination) {
     $dockerfile = Get-Content -LiteralPath (Join-Path $Source 'Dockerfile') -Raw
+    $binding = '@tailwindcss/oxide-linux-x64-gnu'
+    $lock = Get-Content -LiteralPath (Join-Path $Source 'package-lock.json') -Raw
+    if ($lock -cmatch ('"node_modules/' + [regex]::Escape($binding) + '"\s*:\s*\{')) {
+        $install = 'RUN npm ci --no-audit --no-fund'
+        if ([regex]::Matches($dockerfile, '(?m)^' + [regex]::Escape($install) + '\r?$').Count -ne 1) {
+            throw 'The approved Web dependency installation could not be selected uniquely.'
+        }
+        # Fail before Next.js can enter the Tailwind WASI fallback if npm skipped the locked native binding.
+        $dockerfile = $dockerfile.Replace($install, "$install --include=optional && node -e `"require('$binding')`"")
+    }
     $command = '    fi && npm run build --workspace=@unitrack/web'
     if ([regex]::Matches($dockerfile, '(?m)^' + [regex]::Escape($command) + '\r?$').Count -ne 1) {
         throw 'The approved Web build command could not be selected uniquely.'

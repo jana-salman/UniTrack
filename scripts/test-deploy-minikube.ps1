@@ -135,7 +135,13 @@ $failed = 0
                         }
                         $original = Get-Content -LiteralPath (Join-Path $Arguments[-1] 'Dockerfile') -Raw
                         $modified = Get-Content -LiteralPath $Arguments[$recipe + 1] -Raw
-                        if ($modified -cne $original.Replace('    fi && npm run build --workspace=@unitrack/web', '    fi && npm run build --workspace=@unitrack/web -- --webpack')) {
+                        $expected = $original.Replace('    fi && npm run build --workspace=@unitrack/web', '    fi && npm run build --workspace=@unitrack/web -- --webpack')
+                        $lock = Get-Content -LiteralPath (Join-Path $Arguments[-1] 'package-lock.json') -Raw
+                        if ($lock -cmatch '"node_modules/@tailwindcss/oxide-linux-x64-gnu"\s*:\s*\{') {
+                            $expected = $expected.Replace('RUN npm ci --no-audit --no-fund',
+                                'RUN npm ci --no-audit --no-fund --include=optional && node -e "require(''@tailwindcss/oxide-linux-x64-gnu'')"')
+                        }
+                        if ($modified -cne $expected) {
                             throw 'Unexpected change to the approved hosted Web recipe.'
                         }
                         $script:state.webpackRecipe = $true
@@ -487,6 +493,16 @@ try {
             $message -cmatch 'Hosted Web build: Running TypeScript' -and
             $message -cmatch 'failed \(exit 7\). Last stage: Running TypeScript\.' -and
             $message -cnotmatch 'private-fixture') 'Expected safe Web progress and exit diagnostics.'
+    }
+    Run-Test 'hosted Web recipe checks the locked native Tailwind binding during dependency installation' {
+        $source = Join-Path $testRoot 'native-tailwind-recipe'
+        New-Item -ItemType Directory -Path $source | Out-Null
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../Dockerfile') -Destination $source
+        '{"packages":{"node_modules/@tailwindcss/oxide-linux-x64-gnu":{}}}' | Set-Content (Join-Path $source 'package-lock.json')
+        $recipe = Join-Path $source 'Hosted-Web.Dockerfile'
+        & $module { param($src, $dst) New-HostedWebRecipe $src $dst } $source $recipe
+        $command = 'RUN npm ci --no-audit --no-fund --include=optional && node -e "require(''@tailwindcss/oxide-linux-x64-gnu'')"'
+        Assert-True ((Get-Content -LiteralPath $recipe) -ccontains $command) 'Expected the verified native binding to be required before compilation.'
     }
     Run-Test 'hosted bootstrap dry run scopes Kubernetes and performs no image or API writes' {
         $params = New-HostedParameters
