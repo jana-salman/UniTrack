@@ -37,6 +37,7 @@ type ReservationSummary = {
 export interface ReservationRecord extends ReservationSummary {
   borrower_id: string;
   lab_id: number;
+  canCancel?: boolean;
 }
 
 export interface Reservation extends ReservationRecord {
@@ -89,7 +90,8 @@ function isReservationSummary(value: unknown): value is ReservationSummary & Rec
 export function isReservationRecord(value: unknown): value is ReservationRecord {
   return isReservationSummary(value)
     && typeof value.borrower_id === "string" && UUID.test(value.borrower_id)
-    && typeof value.lab_id === "number" && Number.isSafeInteger(value.lab_id) && value.lab_id > 0;
+    && typeof value.lab_id === "number" && Number.isSafeInteger(value.lab_id) && value.lab_id > 0
+    && (value.canCancel === undefined || typeof value.canCancel === "boolean");
 }
 
 export function isReservationCancellation(value: unknown): value is { id: string; status: "cancelled" } {
