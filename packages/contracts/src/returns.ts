@@ -80,10 +80,14 @@ export interface StudentReturnProblem extends OwnReturnProblem {
 
 export function isReturnHistory(value: unknown): value is ReturnHistory {
   return isRecord(value) && isDateString(value.returnedAt) && typeof value.isLate === "boolean"
-    && Array.isArray(value.conditions) && value.conditions.every(row => isRecord(row)
-      && typeof row.id === "string" && UUID_PATTERN.test(row.id)
-      && (row.kitComponentId === null || (typeof row.kitComponentId === "string" && UUID_PATTERN.test(row.kitComponentId)))
-      && isConditionStatus(row.conditionStatus) && (row.notes === null || typeof row.notes === "string") && isDateString(row.recordedAt));
+    && Array.isArray(value.conditions) && value.conditions.every(isRecordedReturnCondition);
+}
+
+export function isRecordedReturnCondition(value: unknown): value is RecordedReturnCondition {
+  return isRecord(value) && typeof value.id === "string" && UUID_PATTERN.test(value.id)
+    && (value.kitComponentId === null || (typeof value.kitComponentId === "string" && UUID_PATTERN.test(value.kitComponentId)))
+    && isConditionStatus(value.conditionStatus) && (value.notes === null || typeof value.notes === "string")
+    && isDateString(value.recordedAt);
 }
 export function isOwnReturnProblem(value: unknown): value is OwnReturnProblem {
   return isRecord(value) && typeof value.loanId === "string" && UUID_PATTERN.test(value.loanId)
