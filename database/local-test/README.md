@@ -37,6 +37,8 @@ From the repository root with Docker Desktop running:
 & .\database\local-test\run.ps1
 ```
 
+If Windows has reserved port 55433, run the non-Minikube harness with -Port 45433 (or another free port). Minikube verification and recovery still use 55433.
+
 No host `psql` is needed. The runner sets `UNITRACK_TEST_DATABASE_URL` only for
 focused Vitest children; those tests reject any URL other than the fixed local
 loopback URL. `-KeepDatabase` preserves only the disposable 55433 project after

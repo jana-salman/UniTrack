@@ -48,7 +48,7 @@ it.each(["student", "lab_assistant", "gateway"] as const)("rejects %s on the int
 
 describe.skipIf(!url).sequential("overdue workflow in disposable PostgreSQL", () => {
   beforeAll(() => {
-    expect(url).toBe("postgresql://unitrack_local_test:local_test_only@127.0.0.1:55433/unitrack_test");
+    expect(url).toBe("postgresql://unitrack_local_test:local_test_only@127.0.0.1:" + Number(process.env.UNITRACK_LOCAL_TEST_PORT ?? "55433") + "/unitrack_test");
     admin = new Pool({ connectionString: url });
     loans = new Pool({ connectionString: url, options: "-c role=unitrack_loans_service" });
     equipment = new Pool({ connectionString: url, options: "-c role=unitrack_equipment_service" });

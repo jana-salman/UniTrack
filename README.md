@@ -2,7 +2,7 @@
 University equipment borrowing and management system.
 
 ## Current layout
-The implemented UniTrack scope runs as four independently deployable Next.js applications. Web keeps Supabase sessions, university-domain checks, UI, and browser-facing gateway routes; Users owns profiles/roles/labs; Equipment owns catalogue/items/kits/status history; Loans owns reservations, due dates and return workflows and calls Equipment over authenticated HTTP. Web has no database driver or direct SQL. Reservation matching and handover are teammate-owned flows; notifications and inspection resolution remain future work.
+The implemented UniTrack scope runs as four independently deployable Next.js applications. Web keeps Supabase sessions, university-domain checks, UI, and browser-facing gateway routes; Users owns profiles/roles/labs; Equipment owns catalogue/items/kits/status history; Loans owns reservations, due dates and return workflows and calls Equipment over authenticated HTTP. Web has no database driver or direct SQL. The integrated workflow covers reservations, handover, return, and inspection resolution. See the [role-based user guide](docs/user-guide.md).
 - apps/web: pages, API routes, components, libraries, tests, public assets and app configuration.
 - services/equipment: authenticated Equipment and kit-management backend and public /health.
 - services/users: authenticated profile/role/name backend and public /health.
@@ -11,8 +11,8 @@ The implemented UniTrack scope runs as four independently deployable Next.js app
 - docs: project records and architecture notes.
 - Root package.json and package-lock.json: workspace commands and one dependency lockfile.
 
-## Local setup
-1. Run npm ci from the repository root.
+## Local development (port 3000)
+1. Use Node.js 24 (CI pins 24.22.3) and run npm ci from the repository root. Follow [local setup](LOCAL_SETUP.md) for workspace configuration.
 2. Create an untracked `.env.local` beside each application's `.env.example` without overwriting an existing file. Obtain real values privately; never copy them into documentation or source control.
 3. Give Web all three service origins and the shared internal JWT secret. Give each backend its own `DATABASE_URL`; Loans also needs the Equipment origin and confirmed direct/session connection affinity.
 4. Run npm run dev:all. Web, Users, Equipment, and Loans listen on ports 3000, 3001, 3002, and 3003. Public process checks are available at `/health` on every application.
@@ -33,7 +33,9 @@ Application-specific commands also work through npm run <command> --workspace=@u
 
 Database scripts stay at database/schema.sql, database/triggers.sql, database/seed.sql and database/migrations/. No npm command runs them automatically. Historical database verification instructions are in database/TESTING.md; they include writes and are not part of application verification. No scripts were executed against the database for this move.
 
-## Docker and Kubernetes
+## Kubernetes releases (hosted Web on port 4301)
+
+For hosted startup use the [Windows startup runbook](docs/hosted-startup.md). Its pinned release can differ from the local checkout. To update an existing hosted deployment, follow the [hosted release runbook](docs/hosted-supabase-kubernetes-integration.md) with an approved CI run and immutable backend digests from the same revision. Keep port 4300 for the separate local fallback.
 
 Use the [Minikube deployment runbook](docs/minikube-deployment-automation.md) for local deployments and the [readiness and recovery guide](docs/pre-sprint-3-readiness.md) for disposable database recovery and Auth environment setup.
 
