@@ -79,6 +79,21 @@ export function isEquipmentComponentSnapshot(value: unknown): value is Equipment
   return isRecord(value) && isUuid(value.id) && typeof value.component_name === "string";
 }
 
+export interface EquipmentHistoryLabels {
+  id: string;
+  lab_id: number;
+  name: string;
+  asset_code: string;
+  components: EquipmentComponentSnapshot[];
+}
+
+export function isEquipmentHistoryLabels(value: unknown): value is EquipmentHistoryLabels {
+  return isRecord(value) && isUuid(value.id)
+    && typeof value.lab_id === "number" && Number.isSafeInteger(value.lab_id) && value.lab_id > 0
+    && typeof value.name === "string" && typeof value.asset_code === "string"
+    && Array.isArray(value.components) && value.components.every(isEquipmentComponentSnapshot);
+}
+
 export interface EquipmentStatusChangeResult {
   itemId: string;
   status: EquipmentStatus;

@@ -1,3 +1,4 @@
+import type { EquipmentComponentSnapshot, EquipmentHistoryLabels } from "@unitrack/contracts";
 import { getDatabasePool } from "./db";
 export const ITEM_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 export async function getItemsByIds(ids: string[], labId: number) {
@@ -8,6 +9,30 @@ export async function getItemsByIds(ids: string[], labId: number) {
 }
 export async function getItem(id: string, labId: number) {
   return (await getItemsByIds([id], labId))[0] ?? null;
+}
+
+export async function getHistoryLabels(ids: string[], labId: number): Promise<EquipmentHistoryLabels[]> {
+  const items = await getItemsByIds(ids, labId);
+  if (!items.length) return [];
+  // Include inactive components so their recorded custody history remains understandable.
+  const { rows } = await getDatabasePool().query<EquipmentComponentSnapshot & { kit_item_id: string }>(
+    `SELECT c.kit_item_id, c.id, c.component_name
+       FROM public.kit_components c
+       JOIN public.kits k ON k.item_id = c.kit_item_id AND k.lab_id = c.lab_id
+      WHERE c.kit_item_id = ANY($1::uuid[]) AND c.lab_id = $2
+      ORDER BY c.component_name, c.id`,
+    [items.map(item => item.id), labId],
+  );
+  const labels = new Map<string, EquipmentComponentSnapshot[]>();
+  for (const { kit_item_id, id, component_name } of rows) {
+    const component = { id, component_name };
+    const group = labels.get(kit_item_id);
+    if (group) group.push(component);
+    else labels.set(kit_item_id, [component]);
+  }
+  return items.map(({ id, lab_id, name, asset_code }) => ({
+    id, lab_id, name, asset_code, components: labels.get(id) ?? [],
+  }));
 }
 
 export async function findItemByIdentifier(

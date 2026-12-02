@@ -33,6 +33,7 @@ export {
   EQUIPMENT_STATUSES,
   isCatalogueItem,
   isEquipmentComponentSnapshot,
+  isEquipmentHistoryLabels,
   isEquipmentItemSnapshot,
   isEquipmentStatus,
   isEquipmentStatusChangeResult,
@@ -40,6 +41,7 @@ export {
 export type {
   CatalogueItem,
   EquipmentComponentSnapshot,
+  EquipmentHistoryLabels,
   EquipmentItemSnapshot,
   EquipmentStatus,
   EquipmentStatusChangeResult,
