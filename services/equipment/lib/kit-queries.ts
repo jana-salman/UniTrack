@@ -8,9 +8,20 @@ export interface KitComponentInput { tracked_item_id: string }
 
 export async function listKits(labId: number) {
   const { rows } = await getDatabasePool().query(
-    `select i.id, i.asset_code, i.name, i.description, i.category_id, i.lab_id,
-            i.condition, i.is_restricted, i.status, i.created_at
-       from public.kits k join public.equipment_items i on i.id = k.item_id
+    `select i.id, i.asset_code, i.name, i.description, i.serial_number, i.category_id, i.lab_id,
+            i.condition, i.is_restricted, i.status, i.created_at, coalesce(components.rows, '[]'::json) as components
+       from public.kits k join public.equipment_items i on i.id = k.item_id and i.lab_id = k.lab_id
+       left join lateral (
+         select json_agg(component order by component.created_at, component.id) as rows
+         from (
+           select c.id, c.component_name, c.quantity_required, c.tracked_item_id,
+                  c.is_required, c.is_active, c.created_at, tracked.asset_code as tracked_asset_code,
+                  tracked.status as tracked_status, tracked.is_restricted as tracked_is_restricted
+           from public.kit_components c
+           left join public.equipment_items tracked on tracked.id = c.tracked_item_id and tracked.lab_id = c.lab_id
+           where c.kit_item_id = k.item_id and c.lab_id = k.lab_id
+         ) component
+       ) components on true
       where k.lab_id = $1 order by i.name, i.asset_code`, [labId]);
   return rows;
 }
