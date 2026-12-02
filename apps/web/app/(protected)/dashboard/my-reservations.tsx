@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { isStudentReservation, type StudentReservation } from "@unitrack/contracts";
+import { CancelReservationButton } from "@/components/CancelReservationButton";
 
 const dateTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 const statuses = {
@@ -14,6 +15,14 @@ const statuses = {
 
 export default function MyReservations() {
   const [reservations, setReservations] = useState<StudentReservation[] | "error" | null>(null);
+  const [revision, setRevision] = useState(0);
+
+  function onCancelled(id: string) {
+    setReservations(rows => Array.isArray(rows)
+      ? rows.map(row => row.id === id ? { ...row, status: "cancelled" } : row)
+      : rows);
+    setRevision(value => value + 1);
+  }
 
   useEffect(() => {
     const controller = new AbortController();
@@ -25,12 +34,12 @@ export default function MyReservations() {
         if (!Array.isArray(data) || !data.every(isStudentReservation)) throw new Error();
         if (!controller.signal.aborted) setReservations(data);
       } catch {
-        if (!controller.signal.aborted) setReservations("error");
+        if (!controller.signal.aborted) setReservations(rows => rows ?? "error");
       }
     }
     void load();
     return () => controller.abort();
-  }, []);
+  }, [revision]);
 
   return (
     <section className="mt-6 space-y-4 rounded-xl border border-slate-200 bg-white p-6" aria-labelledby="my-reservations-heading">
@@ -52,6 +61,7 @@ export default function MyReservations() {
                     Starts <time dateTime={reservation.start_at}>{dateTime.format(new Date(reservation.start_at))}</time>
                     {" · Ends "}<time dateTime={reservation.end_at}>{dateTime.format(new Date(reservation.end_at))}</time>
                   </p>
+                  <CancelReservationButton reservation={reservation} onCancelled={onCancelled} />
                 </li>
               );
             })}
