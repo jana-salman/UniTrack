@@ -2,6 +2,18 @@
 
 Each teammate runs UniTrack on their own Minikube profile and connects to the approved shared Supabase project. The launcher uses namespace `unitrack-hosted` and port 4301. Port 4300 remains available for the separate local fallback.
 
+## Update an existing installation
+
+1. Preserve your working changes. After the release configuration PR is merged, switch to `main` when safe and run `git pull --ff-only origin main`.
+2. Coordinate your first Sprint 3 startup with the database owner. Starting or resuming hosted Loans runs an overdue sweep immediately and every minute. It can mark eligible checked-out equipment as overdue and record the status change in the shared database.
+3. Start Docker Desktop. Open elevated PowerShell as the same Windows user and run the startup command below.
+4. If an update is needed, confirm the hosted prerequisites. The launcher reuses the existing namespace, Secrets, CA, and valid Loans evidence. It takes the publishable key from an environment already configured for the approved hosted project or prompts for it privately to build Web.
+5. After the server-side dry run succeeds and the database owner approves the coordinated rollout, type `DEPLOY minikube/unitrack-hosted` when prompted. The launcher uses the [Sprint 3 release record](../scripts/releases/sprint3-final.json) and the existing Users, Equipment, Loans, Web rollout and verification. Open [UniTrack](http://localhost:4301) when the launcher reports all four Ready.
+
+The [approved publish run](https://github.com/jana-salman/UniTrack/actions/runs/46865069900) contains the three backend images and a CI-only Web image built with synthetic Auth settings. The launcher pulls the pinned backend digests and builds Web locally from the same source revision using the approved public Auth configuration. These steps need no database migration.
+
+If the upgrade fails after an image changes, the deployer attempts to restore the previous verified images in reverse order. Check the local `deployment.json` status and rollback entries before retrying. The [deployment runbook](hosted-supabase-kubernetes-integration.md#dry-run-prepare-and-deploy) covers recovery and the separate port 4300 fallback.
+
 ## First launch
 
 1. On an x64 Windows laptop, start Docker Desktop with its WSL 2 Linux engine and containerd image store. Put Git, Node.js, `kubectl`, and Minikube on PATH. The Windows system drive and the drive containing Docker Desktop's `docker_data.vhdx` must be fully encrypted with BitLocker Protection On.
@@ -24,9 +36,11 @@ Close the launcher-owned port-forward with the command below. Hosted Pods, Minik
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-unitrack.ps1 -Stop
 ~~~
 
-## ZZ's next step
+If localhost:4301 stops responding while Minikube and hosted Web are running, restore the forward from the repository root. This checks the existing target and verifies HTTP access without running a release update. The launcher saves forwarding errors to `%LOCALAPPDATA%\UniTrack\startup\port-forward.stderr.log`.
 
-Run the startup command from elevated PowerShell. The launcher reuses ZZ's existing namespace, CA ConfigMap, and four Secrets. Confirm the pooler mode, supply the publishable key when asked, and use the separate preparation and workload gates. No runtime password re-entry or database migration is needed.
+~~~powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-unitrack.ps1 -ForwardOnly
+~~~
 
 ## Shared database
 

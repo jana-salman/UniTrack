@@ -1,9 +1,10 @@
 [CmdletBinding()]
-param([switch]$Stop, [string]$CaCertificatePath)
+param([switch]$Stop, [switch]$ForwardOnly, [string]$CaCertificatePath)
 
 $ErrorActionPreference = 'Stop'
+if ($Stop -and $ForwardOnly) { throw 'Choose either -Stop or -ForwardOnly.' }
 $startupModule = Import-Module (Join-Path $PSScriptRoot 'MinikubeDeployment.psm1') -PassThru -Force
-$startupOptions = @{ Stop = $Stop; Ca = $CaCertificatePath }
+$startupOptions = @{ Stop = $Stop; ForwardOnly = $ForwardOnly; Ca = $CaCertificatePath }
 
 & $startupModule {
     param($options)
@@ -15,7 +16,7 @@ $startupOptions = @{ Stop = $Stop; Ca = $CaCertificatePath }
     $HostedPoolerHost = 'aws-0-eu-west-1.pooler.supabase.com'
     $RolloutSeconds = 120
     $names = @('users', 'equipment', 'loans', 'web')
-    $releasePath = Join-Path $script:root 'scripts/releases/ci-31.json'
+    $releasePath = Join-Path $script:root 'scripts/releases/sprint3-final.json'
     $stateRoot = Join-Path $env:LOCALAPPDATA 'UniTrack/startup'
     $reportRoot = Join-Path ([IO.Path]::GetTempPath()) 'unitrack-deployments'
     $renderRoot = Join-Path ([IO.Path]::GetTempPath()) ('unitrack-start-render-' + [guid]::NewGuid())
@@ -72,10 +73,12 @@ $startupOptions = @{ Stop = $Stop; Ca = $CaCertificatePath }
                 throw 'Port 4301 already has a listener that was not recognized as the hosted Web forward.'
             }
         } else {
-            $p = Start-Process -FilePath (Get-Command kubectl.exe -CommandType Application).Source -ArgumentList $forwardArgs -PassThru -WindowStyle Hidden
+            New-Item -ItemType Directory -Force $stateRoot | Out-Null
+            $errorLog = Join-Path $stateRoot 'port-forward.stderr.log'
+            $p = Start-Process -FilePath (Get-Command kubectl.exe -CommandType Application).Source -ArgumentList $forwardArgs -PassThru -WindowStyle Hidden -RedirectStandardError $errorLog
             try {
                 $owned = Get-StartupForward $p.Id
-                if (-not $owned) { throw 'Could not confirm the hosted Web port-forward process.' }
+                if (-not $owned) { throw "Could not confirm the hosted Web port-forward process. See $errorLog." }
                 Save-StartupState 'port-forward' @{ id = $p.Id; started = $owned.CreationDate.ToUniversalTime().ToString('o') }
             } catch {
                 if (-not $p.HasExited) { $p.Kill() }
@@ -89,9 +92,18 @@ $startupOptions = @{ Stop = $Stop; Ca = $CaCertificatePath }
                 if ($code -cne '200') { throw 'Unexpected hosted Web response.' }
             }
         } catch {
-            if ($owned) { Stop-StartupForward }
+            if ($owned) {
+                Stop-StartupForward
+                throw "Hosted Web did not respond through the new port-forward. See $errorLog."
+            }
             throw
         }
+    }
+
+    function Restore-StartupForward {
+        Assert-Target
+        Start-StartupForward
+        Write-Host 'UniTrack is ready at http://localhost:4301'
     }
 
     function Assert-StartupStorage {
@@ -172,6 +184,7 @@ $startupOptions = @{ Stop = $Stop; Ca = $CaCertificatePath }
 
     function Get-StartupPlan($Deployments, $Release) {
         $gap = $false
+        $update = $false
         foreach ($name in $names) {
             $deployment = $Deployments[$name]
             if (-not $deployment) { $gap = $true; continue }
@@ -179,12 +192,50 @@ $startupOptions = @{ Stop = $Stop; Ca = $CaCertificatePath }
             $app = Get-App $deployment
             if ($deployment.spec.replicas -ne 1) { throw "Unexpected replica count for $name." }
             if ($name -eq 'web') {
-                if ($app.image -cnotmatch ('^unitrack-web:hosted-auth-' + $Release.revision.Substring(0, 12) + '-[a-f0-9]{32}$')) {
-                    throw 'Existing Web does not match the expected hosted release.'
-                }
-            } elseif ($app.image -cne $Release.images.$name) { throw "Existing $name does not use the approved digest." }
+                if ($app.image -cnotmatch ('^unitrack-web:hosted-auth-' + $Release.revision.Substring(0, 12) + '-[a-f0-9]{32}$')) { $update = $true }
+            } elseif ($app.image -cne $Release.images.$name) { $update = $true }
         }
-        $names | Where-Object { -not $Deployments[$_] }
+        $missing = @($names | Where-Object { -not $Deployments[$_] })
+        if ($update -and $missing.Count) { throw 'Finish or recover the existing partial release before updating it.' }
+        @{ missing = $missing; update = $update }
+    }
+
+    function Read-StartupPublishableKey {
+        $entry = Read-Host 'Enter the approved Supabase publishable key' -AsSecureString
+        try {
+            $key = [Net.NetworkCredential]::new('', $entry).Password.Trim()
+            if (-not $key) { throw 'The publishable key is required.' }
+            return $key
+        } finally { $entry.Dispose() }
+    }
+
+    function Invoke-StartupRelease {
+        param([switch]$Bootstrap)
+        Confirm-StartupAction 'CONFIRM HOSTED DATABASE PREREQUISITES'
+        $origin = "https://$HostedProjectRef.supabase.co"
+        $priorUrl = $env:NEXT_PUBLIC_SUPABASE_URL
+        $priorKey = $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY
+        try {
+            if ($priorUrl -cnotin @($origin, "$origin/") -or [string]::IsNullOrWhiteSpace($priorKey)) {
+                $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = Read-StartupPublishableKey
+            }
+            $env:NEXT_PUBLIC_SUPABASE_URL = $origin
+            Assert-AuthConfiguration
+            $parameters = @{
+                Environment = 'Hosted'; HostedProjectRef = $HostedProjectRef; HostedPoolerHost = $HostedPoolerHost
+                ConfirmHostedPrerequisites = $true; ReleasePath = $releasePath; ReportRoot = $reportRoot; HostedBootstrap = $Bootstrap
+            }
+            Assert-StartupBinding
+            Invoke-UniTrackDeployment @parameters
+            Assert-StartupBinding
+            if (-not $Bootstrap) {
+                Write-Host 'Hosted Loans reconciles overdue equipment on startup and every minute. Confirm the coordinated rollout before authorizing DEPLOY.'
+            }
+            Invoke-UniTrackDeployment @parameters -Apply
+        } finally {
+            $env:NEXT_PUBLIC_SUPABASE_URL = $priorUrl
+            $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = $priorKey
+        }
     }
 
     function Find-StartupReport($Release) {
@@ -223,11 +274,8 @@ $startupOptions = @{ Stop = $Stop; Ca = $CaCertificatePath }
         $priorKey = $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY
         try {
             if ($missingImages -contains 'web') {
-                $entry = Read-Host 'Enter the approved Supabase publishable key' -AsSecureString
-                try {
-                    $env:NEXT_PUBLIC_SUPABASE_URL = "https://$HostedProjectRef.supabase.co"
-                    $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = [Net.NetworkCredential]::new('', $entry).Password
-                } finally { $entry.Dispose() }
+                $env:NEXT_PUBLIC_SUPABASE_URL = "https://$HostedProjectRef.supabase.co"
+                $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = Read-StartupPublishableKey
                 Assert-AuthConfiguration
                 $authProbe = Get-Content -LiteralPath (Join-Path $script:root 'scripts/check-hosted-auth.cjs') -Raw
                 Invoke-Tool node @('-e', $authProbe, $env:NEXT_PUBLIC_SUPABASE_URL) 'Verify hosted Auth public key and TLS' 15 $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY | Out-Null
@@ -267,6 +315,9 @@ $startupOptions = @{ Stop = $Stop; Ca = $CaCertificatePath }
         if ($platform -cnotmatch '^linux/(x86_64|amd64)$') { throw 'The approved release requires Linux amd64.' }
         Assert-StartupStorage
         $saved = Read-StartupState 'loans-evidence'
+        # Reading the field from kubeconfig succeeds even when no context is selected.
+        $contextQuery = @('config', 'view', '-o', 'jsonpath={.current-context}')
+        $currentContext = Invoke-Tool kubectl $contextQuery 'Read startup Kubernetes context'
         $status = minikube -p minikube status --output=json 2>$null
         $running = $false
         if ($LASTEXITCODE -eq 0 -and $status) {
@@ -275,10 +326,12 @@ $startupOptions = @{ Stop = $Stop; Ca = $CaCertificatePath }
         }
         if (-not $running) {
             if ((Invoke-Tool docker @('context', 'show') 'Check default Docker context') -cne $DockerContext) { throw 'Select Docker context desktop-linux before starting Minikube.' }
-            $currentContext = kubectl config current-context 2>$null
-            $keepContext = if ($currentContext -and $currentContext -cne 'minikube') { @('--keep-context') } else { @() }
+            $keepContext = @(if ($currentContext -and $currentContext -cne 'minikube') { '--keep-context' })
             minikube -p minikube start --driver=docker --container-runtime=containerd @keepContext
             if ($LASTEXITCODE -ne 0) { throw 'Minikube could not start.' }
+        }
+        if (-not $currentContext -and -not (Invoke-Tool kubectl $contextQuery 'Read startup Kubernetes context')) {
+            Invoke-Tool kubectl @('config', 'use-context', 'minikube') 'Select the existing Minikube context' | Out-Null
         }
         $release = Read-Release $releasePath
         Assert-OriginalHostedProject $release.revision
@@ -338,32 +391,20 @@ $startupOptions = @{ Stop = $Stop; Ca = $CaCertificatePath }
         }
         $deployments = @{}
         foreach ($name in $names) { $deployments[$name] = Get-StartupObject deployment $name }
-        $missing = @(Get-StartupPlan $deployments $release)
+        $plan = Get-StartupPlan $deployments $release
+        if ($plan.update) {
+            Invoke-StartupRelease
+            foreach ($name in $names) { $deployments[$name] = Get-StartupObject deployment $name }
+            $verified = Get-StartupPlan $deployments $release
+            if ($verified.update -or $verified.missing.Count) { throw 'Hosted Deployments do not match the updated release.' }
+            Stop-StartupForward
+        }
+        $missing = $plan.missing
         if ($missing.Count) {
             $prepared = Find-StartupReport $release
             if (-not $prepared) {
                 if ($missing.Count -ne 4) { throw 'Recover the matching prepared report before resuming the partial deployment.' }
-                Confirm-StartupAction 'CONFIRM HOSTED DATABASE PREREQUISITES'
-                $entry = Read-Host 'Enter the approved Supabase publishable key' -AsSecureString
-                $priorUrl = $env:NEXT_PUBLIC_SUPABASE_URL
-                $priorKey = $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY
-                try {
-                    if (-not $entry.Length) { throw 'The publishable key is required.' }
-                    $env:NEXT_PUBLIC_SUPABASE_URL = "https://$HostedProjectRef.supabase.co"
-                    $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = [Net.NetworkCredential]::new('', $entry).Password
-                    $parameters = @{
-                        Environment = 'Hosted'; HostedProjectRef = $HostedProjectRef; HostedPoolerHost = $HostedPoolerHost
-                        ConfirmHostedPrerequisites = $true; ReleasePath = $releasePath; ReportRoot = $reportRoot; HostedBootstrap = $true
-                    }
-                    Assert-StartupBinding
-                    Invoke-UniTrackDeployment @parameters
-                    Assert-StartupBinding
-                    Invoke-UniTrackDeployment @parameters -Apply
-                } finally {
-                    $entry.Dispose()
-                    $env:NEXT_PUBLIC_SUPABASE_URL = $priorUrl
-                    $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = $priorKey
-                }
+                Invoke-StartupRelease -Bootstrap
                 $prepared = Find-StartupReport $release
                 if (-not $prepared) { throw 'No successfully prepared deployment report was produced.' }
             }
@@ -371,6 +412,7 @@ $startupOptions = @{ Stop = $Stop; Ca = $CaCertificatePath }
             foreach ($name in $names) { $images[$name] = $prepared.images.$name }
             Repair-StartupImages $images $release
             Assert-StartupBinding
+            Write-Host 'Hosted Loans reconciles overdue equipment on startup and every minute. Confirm the coordinated rollout before authorizing workload deployment.'
             Confirm-StartupAction 'APPROVE WORKLOAD DEPLOYMENT minikube/unitrack-hosted'
             $HostedBootstrap = $true
             New-Item -ItemType Directory $renderRoot | Out-Null
@@ -419,7 +461,9 @@ $startupOptions = @{ Stop = $Stop; Ca = $CaCertificatePath }
     try {
         try { $locked = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
         if (-not $locked) { throw 'Another UniTrack launcher is running.' }
-        if ($options.Stop) { Stop-StartupForward } else {
+        if ($options.Stop) { Stop-StartupForward }
+        elseif ($options.ForwardOnly) { Restore-StartupForward }
+        else {
             try { Invoke-Startup }
             finally { if ($renderRoot) { Remove-StartupScratch $renderRoot } }
         }
