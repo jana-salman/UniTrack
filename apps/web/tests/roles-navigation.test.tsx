@@ -62,6 +62,7 @@ describe("roles and navigation", () => {
     );
 
     expect(markup.includes('href="/inspection"')).toBe(role === "lab_assistant");
+    expect(markup.includes('href="/borrowing-history"')).toBe(role === "lab_assistant" || role === "lab_manager");
 
     expect(markup.includes('href="/scan"')).toBe(
       role !== "student"
