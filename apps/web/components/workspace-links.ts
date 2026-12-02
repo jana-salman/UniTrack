@@ -1,3 +1,4 @@
+import { isBorrowingHistoryRole } from "@unitrack/contracts";
 import type { ProfileRole } from "@/lib/auth/model";
 import type { IconName } from "./icon";
 
@@ -56,6 +57,10 @@ export function workspaceLinks(role: ProfileRole): WorkspaceLink[] {
   if (role === "lab_assistant") links.push({
     href: "/inspection", label: "Pending inspections", icon: "equipment",
     description: "Review equipment returned for inspection.",
+  });
+  if (isBorrowingHistoryRole(role)) links.push({
+    href: "/borrowing-history", label: "Borrowing History", icon: "equipment",
+    description: "Review your laboratory’s loans and recorded equipment conditions.",
   });
   if (role === "lab_manager") links.push(...management);
   return links;

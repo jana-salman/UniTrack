@@ -33,6 +33,7 @@ export {
   EQUIPMENT_STATUSES,
   isCatalogueItem,
   isEquipmentComponentSnapshot,
+  isEquipmentHistoryLabels,
   isEquipmentItemSnapshot,
   isEquipmentStatus,
   isEquipmentStatusChangeResult,
@@ -40,6 +41,7 @@ export {
 export type {
   CatalogueItem,
   EquipmentComponentSnapshot,
+  EquipmentHistoryLabels,
   EquipmentItemSnapshot,
   EquipmentStatus,
   EquipmentStatusChangeResult,
@@ -54,6 +56,9 @@ export type { ConditionStatus, ReturnLoan, ReturnLoanWire, ReturnDetails, Pickup
 
 export { isLoanDueDate, isOwnLoanRecord, isReservation, isReservationCancellation, isReservationRecord, isStudentLoan, isStudentReservation, LOANS_ERROR_CONTRACT, reservationReleaseLeaseKey } from "./loans.js";
 export type { LoanDueDate, OwnLoanRecord, Reservation, ReservationRecord, ReservationStatus, StudentLoan, StudentLoanStatus, StudentReservation } from "./loans.js";
+
+export { BORROWING_HISTORY_ROLES, isBorrowingHistoryRole, isBorrowingHistoryRecord, isBorrowingHistoryEntry } from "./borrowing-history.js";
+export type { BorrowingHistoryRecord, BorrowingHistoryEntry, HistoryCondition } from "./borrowing-history.js";
 
 export {
   HANDOVER_CONDITION_LABELS,
