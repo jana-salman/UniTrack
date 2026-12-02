@@ -158,7 +158,7 @@ Use an independently generated high-entropy JWT secret (at least 32 bytes) share
 
 ## Dry run, prepare, and deploy
 
-For teammate startup and shutdown, use the [hosted startup guide](hosted-startup.md). The manual workflow below remains available for troubleshooting and review.
+For teammate startup, updates, and shutdown, use the [hosted startup guide](hosted-startup.md). The manual workflow below uses the same release record and remains available for troubleshooting and review.
 
 Offline checks can run without hosted access:
 
@@ -178,7 +178,7 @@ $hosted = @{
     HostedProjectRef = '<approved-project-ref>'
     HostedPoolerHost = '<approved-shared-pooler-host>'
     ConfirmHostedPrerequisites = $true
-    ReleasePath = 'scripts/releases/ci-31.json'
+    ReleasePath = 'scripts/releases/sprint3-final.json'
 }
 ./scripts/deploy-minikube.ps1 @hosted -HostedBootstrap
 ```
