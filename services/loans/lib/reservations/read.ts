@@ -5,10 +5,12 @@ import { getDatabasePool } from "../db";
 type Row = Omit<ReservationRecord, "start_at" | "end_at"> & { start_at: Date; end_at: Date; blocked?: boolean };
 
 export async function getOwnReservations(borrowerId: string, labId: number): Promise<ReservationRecord[]> {
+  // The read still works on databases awaiting the handover column migration.
   const { rows } = await getDatabasePool().query<Row>(
     `SELECT id, item_id, borrower_id, lab_id, start_at, end_at, status,
             status = 'confirmed' AND (
-              (handover_operation IS NOT NULL AND handover_operation ->> 'state' IS DISTINCT FROM 'compensated')
+              (NULLIF(to_jsonb(r) -> 'handover_operation', 'null'::jsonb) IS NOT NULL
+                AND to_jsonb(r) #>> '{handover_operation,state}' IS DISTINCT FROM 'compensated')
               OR EXISTS (SELECT 1 FROM public.loans WHERE reservation_id = r.id)
             ) AS blocked
        FROM public.reservations r
