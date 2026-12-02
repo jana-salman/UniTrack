@@ -54,7 +54,11 @@ function Assert-HostedSecrets {}
 function Confirm-StartupAction($Phrase) { $calls.Add($Phrase) }
 function Read-StartupState($Name) { if ($Name -eq 'loans-evidence') { $state.evidence } }
 function Save-StartupState($Name, $Value) { $state.evidence = $Value }
-function Read-Host { param($Prompt, [switch]$AsSecureString); ConvertTo-SecureString 'synthetic fixture' -AsPlainText -Force }
+function Read-Host {
+    param($Prompt, [switch]$AsSecureString)
+    if ($Prompt -eq 'Enter the approved Supabase publishable key') { $calls.Add('input:public-key') }
+    ConvertTo-SecureString 'synthetic fixture' -AsPlainText -Force
+}
 function Get-Item { [pscustomobject]@{ PSIsContainer = $false; Length = 100; Name = 'prod-ca-2021.crt'; FullName = 'fake-certificate' } }
 function Get-StartupObject($Kind, $Name) {
     if ($Kind -eq 'namespace') { return $state.cluster }
@@ -71,8 +75,21 @@ function Test-StartupLoans { $calls.Add('loans:verify') }
 function Find-StartupReport { if ($state.prepared) { @{ images = [pscustomobject]$fakeImages } } }
 function Invoke-UniTrackDeployment {
     param($Environment, $HostedProjectRef, $HostedPoolerHost, $ConfirmHostedPrerequisites, $ReleasePath, $ReportRoot, $HostedBootstrap, [switch]$Apply)
-    if (-not $HostedBootstrap) { throw 'Expected existing hosted bootstrap.' }
-    if ($Apply) { $calls.Add('prepare'); $state.prepared = $true } else { $calls.Add('dry-run') }
+    Assert-Equal $Environment 'Hosted' 'hosted release mode'
+    Assert-Equal $ConfirmHostedPrerequisites $true 'hosted prerequisite gate'
+    if ($HostedBootstrap) {
+        if ($Apply) { $calls.Add('prepare'); $state.prepared = $true } else { $calls.Add('dry-run') }
+    } else {
+        if (-not $Apply) {
+            $calls.Add('update:dry-run')
+            if ($state.failDryRun) { throw 'Rollout preflight failed.' }
+            return
+        }
+        if (-not $calls.Contains('update:dry-run')) { throw 'Expected the update dry run first.' }
+        $calls.Add('update:apply')
+        if ($state.rejectUpdate) { throw 'Deployment authorization was not given.' }
+        foreach ($name in $names) { $state.deployments[$name] = Deployment $name }
+    }
 }
 function Repair-StartupImages { $calls.Add('images:verify') }
 function New-ReleaseOverlay {}
@@ -100,12 +117,13 @@ function Get-Deployment($Name) { $state.deployments[$Name] }
 function Get-RuntimeImage { @{ id = 'mock-image-id' } }
 function Assert-Rollout($Name) { $calls.Add("health:$Name") }
 function Start-StartupForward { $calls.Add('forward') }
+function Stop-StartupForward { $calls.Add('forward:reset') }
 
 $release = Read-Release $releasePath
 $fakeImages = @{ web = "unitrack-web:hosted-auth-$($release.revision.Substring(0, 12))-$('a' * 32)" }
 foreach ($name in 'users', 'equipment', 'loans') { $fakeImages[$name] = $release.images.$name }
 $options = @{ Ca = 'fake-certificate' }
-foreach ($scenario in 'fresh', 'configured', 'complete', 'partial', 'changed-binding', 'unprotected') {
+foreach ($scenario in 'fresh', 'configured', 'complete', 'partial', 'changed-binding', 'unprotected', 'update', 'update-rejected', 'update-dry-run-failed', 'old-partial') {
     $calls = New-Object 'Collections.Generic.List[string]'
     $state = @{ secrets = @{}; deployments = @{}; stopped = $false }
     if ($scenario -ne 'fresh') {
@@ -115,11 +133,14 @@ foreach ($scenario in 'fresh', 'configured', 'complete', 'partial', 'changed-bin
             $state.secrets[$name] = ObjectMetadata $name
         }
     } else { $state.stopped = $true }
-    if ($scenario -in 'complete', 'partial', 'changed-binding') {
+    if ($scenario -in 'complete', 'partial', 'changed-binding', 'update', 'update-rejected', 'update-dry-run-failed', 'old-partial') {
         $state.evidence = @{ binding = Get-LoansBinding $state.cluster $state.secrets['unitrack-loans-db'] $state.ca }
         $state.prepared = $true
-        $existing = if ($scenario -eq 'partial') { @('users', 'equipment') } else { $names }
+        $existing = if ($scenario -in 'partial', 'old-partial') { @('users', 'equipment') } else { $names }
         foreach ($name in $existing) { $state.deployments[$name] = Deployment $name }
+    }
+    if ($scenario -in 'update', 'update-rejected', 'update-dry-run-failed', 'old-partial') {
+        $state.deployments.users.spec.template.spec.containers[0].image = 'ghcr.io/jana-salman/unitrack-users@sha256:' + ('f' * 64)
     }
     if ($scenario -eq 'changed-binding') { $state.secrets['unitrack-loans-db'].metadata.resourceVersion = '2' }
     if ($scenario -eq 'unprotected') {
@@ -129,8 +150,42 @@ foreach ($scenario in 'fresh', 'configured', 'complete', 'partial', 'changed-bin
         Assert-Equal $calls.Count 0 $scenario
         continue
     }
-    try { Invoke-Startup }
-    finally { if (Test-Path -LiteralPath $renderRoot) { [IO.Directory]::Delete($renderRoot) } }
+    if ($scenario -eq 'old-partial') {
+        try { Invoke-Startup; throw 'Expected partial release refusal' }
+        catch { Assert-Equal $_.Exception.Message 'Finish or recover the existing partial release before updating it.' $scenario }
+        Assert-Equal (@($calls | Where-Object { $_ -match '^(update:|create:|forward|prepare)' }).Count) 0 $scenario
+        continue
+    }
+    if ($scenario -eq 'update-rejected') { $state.rejectUpdate = $true }
+    if ($scenario -eq 'update-dry-run-failed') { $state.failDryRun = $true }
+    $oldUrl = $env:NEXT_PUBLIC_SUPABASE_URL
+    $oldKey = $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY
+    $env:NEXT_PUBLIC_SUPABASE_URL = "https://$HostedProjectRef.supabase.co"
+    $callerKey = if ($scenario -eq 'configured') { '' } else { 'synthetic public fixture' }
+    $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = $callerKey
+    try {
+        if ($scenario -eq 'update-dry-run-failed') {
+            try { Invoke-Startup; throw 'Expected failed dry run' }
+            catch { Assert-Equal $_.Exception.Message 'Rollout preflight failed.' $scenario }
+            Assert-Equal ($calls -contains 'update:apply') $false $scenario
+            Assert-Equal ($calls -contains 'forward:reset') $false $scenario
+            continue
+        }
+        if ($scenario -eq 'update-rejected') {
+            try { Invoke-Startup; throw 'Expected update approval refusal' }
+            catch { Assert-Equal $_.Exception.Message 'Deployment authorization was not given.' $scenario }
+            Assert-Equal ($calls -contains 'forward') $false $scenario
+            Assert-Equal ($calls -contains 'forward:reset') $false $scenario
+            continue
+        }
+        Invoke-Startup
+        Assert-Equal ([string]$env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY) $callerKey 'caller public configuration'
+    }
+    finally {
+        $env:NEXT_PUBLIC_SUPABASE_URL = $oldUrl
+        $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = $oldKey
+        if (Test-Path -LiteralPath $renderRoot) { [IO.Directory]::Delete($renderRoot) }
+    }
     $expectedCreates = switch ($scenario) {
         { $_ -in 'fresh', 'configured' } { 'create:users,create:equipment,create:loans,create:web' }
         'partial' { 'create:loans,create:web' }
@@ -139,13 +194,17 @@ foreach ($scenario in 'fresh', 'configured', 'complete', 'partial', 'changed-bin
     Assert-Equal (($calls | Where-Object { $_ -like 'create:*' }) -join ',') $expectedCreates $scenario
     Assert-Equal (@($calls | Where-Object { $_ -like 'secret:*' }).Count) $(if ($scenario -eq 'fresh') { 4 } else { 0 }) $scenario
     Assert-Equal ($calls -contains 'prepare') ($scenario -in 'fresh', 'configured') $scenario
-    Assert-Equal ($calls -contains 'CONFIRM HOSTED DATABASE PREREQUISITES') ($scenario -in 'fresh', 'configured') $scenario
+    Assert-Equal ($calls -contains 'CONFIRM HOSTED DATABASE PREREQUISITES') ($scenario -in 'fresh', 'configured', 'update') $scenario
     Assert-Equal ($calls -contains 'loans:verify') ($scenario -in 'fresh', 'configured', 'changed-binding') $scenario
     Assert-Equal ($calls -contains 'APPROVE WORKLOAD DEPLOYMENT minikube/unitrack-hosted') ($scenario -in 'fresh', 'configured', 'partial') $scenario
     Assert-Equal ($calls -contains 'start:minikube') ($scenario -eq 'fresh') $scenario
+    Assert-Equal ($calls -contains 'input:public-key') ($scenario -eq 'configured') $scenario
+    Assert-Equal ($calls -contains 'update:dry-run') ($scenario -eq 'update') $scenario
+    Assert-Equal ($calls -contains 'update:apply') ($scenario -eq 'update') $scenario
+    Assert-Equal ($calls -contains 'forward:reset') ($scenario -eq 'update') $scenario
     Assert-Equal $calls[$calls.Count - 1] 'forward' $scenario
 }
-Write-Host 'Startup tests passed: fresh, configured, complete, partial, changed Secrets, and unprotected storage.'
+Write-Host 'Startup tests passed: fresh, configured, complete, partial, changed Secrets, unprotected storage, approved update, denied update, failed dry run, and mismatched partial release.'
 
 & {
     $calls = New-Object 'Collections.Generic.List[string]'

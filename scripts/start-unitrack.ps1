@@ -172,6 +172,7 @@ $startupOptions = @{ Stop = $Stop; Ca = $CaCertificatePath }
 
     function Get-StartupPlan($Deployments, $Release) {
         $gap = $false
+        $update = $false
         foreach ($name in $names) {
             $deployment = $Deployments[$name]
             if (-not $deployment) { $gap = $true; continue }
@@ -179,12 +180,44 @@ $startupOptions = @{ Stop = $Stop; Ca = $CaCertificatePath }
             $app = Get-App $deployment
             if ($deployment.spec.replicas -ne 1) { throw "Unexpected replica count for $name." }
             if ($name -eq 'web') {
-                if ($app.image -cnotmatch ('^unitrack-web:hosted-auth-' + $Release.revision.Substring(0, 12) + '-[a-f0-9]{32}$')) {
-                    throw 'Existing Web does not match the expected hosted release.'
-                }
-            } elseif ($app.image -cne $Release.images.$name) { throw "Existing $name does not use the approved digest." }
+                if ($app.image -cnotmatch ('^unitrack-web:hosted-auth-' + $Release.revision.Substring(0, 12) + '-[a-f0-9]{32}$')) { $update = $true }
+            } elseif ($app.image -cne $Release.images.$name) { $update = $true }
         }
-        $names | Where-Object { -not $Deployments[$_] }
+        $missing = @($names | Where-Object { -not $Deployments[$_] })
+        if ($update -and $missing.Count) { throw 'Finish or recover the existing partial release before updating it.' }
+        @{ missing = $missing; update = $update }
+    }
+
+    function Invoke-StartupRelease {
+        param([switch]$Bootstrap)
+        Confirm-StartupAction 'CONFIRM HOSTED DATABASE PREREQUISITES'
+        $origin = "https://$HostedProjectRef.supabase.co"
+        $priorUrl = $env:NEXT_PUBLIC_SUPABASE_URL
+        $priorKey = $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY
+        $entry = $null
+        try {
+            if ($priorUrl -cnotin @($origin, "$origin/") -or [string]::IsNullOrWhiteSpace($priorKey)) {
+                $entry = Read-Host 'Enter the approved Supabase publishable key' -AsSecureString
+                if (-not $entry.Length) { throw 'The publishable key is required.' }
+                $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = [Net.NetworkCredential]::new('', $entry).Password
+            }
+            $env:NEXT_PUBLIC_SUPABASE_URL = $origin
+            $parameters = @{
+                Environment = 'Hosted'; HostedProjectRef = $HostedProjectRef; HostedPoolerHost = $HostedPoolerHost
+                ConfirmHostedPrerequisites = $true; ReleasePath = $releasePath; ReportRoot = $reportRoot; HostedBootstrap = $Bootstrap
+            }
+            Assert-StartupBinding
+            Invoke-UniTrackDeployment @parameters
+            Assert-StartupBinding
+            if (-not $Bootstrap) {
+                Write-Host 'Hosted Loans reconciles overdue equipment on startup and every minute. Confirm the coordinated rollout before authorizing DEPLOY.'
+            }
+            Invoke-UniTrackDeployment @parameters -Apply
+        } finally {
+            if ($entry) { $entry.Dispose() }
+            $env:NEXT_PUBLIC_SUPABASE_URL = $priorUrl
+            $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = $priorKey
+        }
     }
 
     function Find-StartupReport($Release) {
@@ -338,32 +371,20 @@ $startupOptions = @{ Stop = $Stop; Ca = $CaCertificatePath }
         }
         $deployments = @{}
         foreach ($name in $names) { $deployments[$name] = Get-StartupObject deployment $name }
-        $missing = @(Get-StartupPlan $deployments $release)
+        $plan = Get-StartupPlan $deployments $release
+        if ($plan.update) {
+            Invoke-StartupRelease
+            foreach ($name in $names) { $deployments[$name] = Get-StartupObject deployment $name }
+            $verified = Get-StartupPlan $deployments $release
+            if ($verified.update -or $verified.missing.Count) { throw 'Hosted Deployments do not match the updated release.' }
+            Stop-StartupForward
+        }
+        $missing = $plan.missing
         if ($missing.Count) {
             $prepared = Find-StartupReport $release
             if (-not $prepared) {
                 if ($missing.Count -ne 4) { throw 'Recover the matching prepared report before resuming the partial deployment.' }
-                Confirm-StartupAction 'CONFIRM HOSTED DATABASE PREREQUISITES'
-                $entry = Read-Host 'Enter the approved Supabase publishable key' -AsSecureString
-                $priorUrl = $env:NEXT_PUBLIC_SUPABASE_URL
-                $priorKey = $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY
-                try {
-                    if (-not $entry.Length) { throw 'The publishable key is required.' }
-                    $env:NEXT_PUBLIC_SUPABASE_URL = "https://$HostedProjectRef.supabase.co"
-                    $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = [Net.NetworkCredential]::new('', $entry).Password
-                    $parameters = @{
-                        Environment = 'Hosted'; HostedProjectRef = $HostedProjectRef; HostedPoolerHost = $HostedPoolerHost
-                        ConfirmHostedPrerequisites = $true; ReleasePath = $releasePath; ReportRoot = $reportRoot; HostedBootstrap = $true
-                    }
-                    Assert-StartupBinding
-                    Invoke-UniTrackDeployment @parameters
-                    Assert-StartupBinding
-                    Invoke-UniTrackDeployment @parameters -Apply
-                } finally {
-                    $entry.Dispose()
-                    $env:NEXT_PUBLIC_SUPABASE_URL = $priorUrl
-                    $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = $priorKey
-                }
+                Invoke-StartupRelease -Bootstrap
                 $prepared = Find-StartupReport $release
                 if (-not $prepared) { throw 'No successfully prepared deployment report was produced.' }
             }
@@ -371,6 +392,7 @@ $startupOptions = @{ Stop = $Stop; Ca = $CaCertificatePath }
             foreach ($name in $names) { $images[$name] = $prepared.images.$name }
             Repair-StartupImages $images $release
             Assert-StartupBinding
+            Write-Host 'Hosted Loans reconciles overdue equipment on startup and every minute. Confirm the coordinated rollout before authorizing workload deployment.'
             Confirm-StartupAction 'APPROVE WORKLOAD DEPLOYMENT minikube/unitrack-hosted'
             $HostedBootstrap = $true
             New-Item -ItemType Directory $renderRoot | Out-Null
