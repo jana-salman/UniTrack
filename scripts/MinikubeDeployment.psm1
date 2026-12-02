@@ -23,6 +23,7 @@ function Invoke-Tool {
     $start.RedirectStandardError = $true
     $start.RedirectStandardInput = $true
     $start.StandardOutputEncoding = $script:utf8
+    $start.EnvironmentVariables.Remove('UNITRACK_GITHUB_TOKEN')
     $process = [Diagnostics.Process]::Start($start)
     try {
         $stdout = $process.StandardOutput.ReadToEndAsync()
@@ -106,10 +107,50 @@ function Read-Release($Path) {
 }
 
 function Get-CiMetadata($Path) {
+    if ($Path -cnotmatch '\Aruns/[1-9][0-9]{0,19}/attempts/[1-9][0-9]{0,5}(?:/jobs)?\z') {
+        throw 'Unexpected GitHub Actions metadata path.'
+    }
     $uri = "https://api.github.com/repos/$script:repository/actions/$Path"
-    Invoke-Tool curl @('--disable', '--fail', '--silent', '--show-error', '--compressed', '--max-time', '25',
-        '--header', 'Accept: application/vnd.github+json', '--user-agent', 'UniTrack-Minikube-Deploy', $uri) 'Read GitHub Actions metadata (check connectivity and API access)' |
-        ConvertFrom-Json
+    $args = @('--disable', '--include', '--suppress-connect-headers', '--silent', '--show-error', '--compressed', '--max-time', '25',
+        '--header', 'Accept: application/vnd.github+json', '--user-agent', 'UniTrack-Minikube-Deploy')
+    $config = $null
+    $token = if ($script:startupGitHubToken) { $script:startupGitHubToken } else { $env:UNITRACK_GITHUB_TOKEN }
+    if (-not [string]::IsNullOrWhiteSpace($token)) {
+        if ($token -cnotmatch '\A[A-Za-z0-9._-]{1,512}\z') { throw 'UNITRACK_GITHUB_TOKEN is not a valid token format.' }
+        # curl reads this configuration over stdin so the token stays out of argv and child environments.
+        $config = 'header = "Authorization: Bearer ' + $token + '"' + [char]10
+        $args += @('--config', '-')
+    }
+    $body = Invoke-Tool curl ($args + $uri) 'Read GitHub Actions metadata (check connectivity and API access)' 30 $config
+    do {
+        $head = [regex]::Match($body, '\AHTTP/\S+ (?<status>[0-9]{3})[^\r\n]*\r?\n(?<headers>(?:[^\r\n]+\r?\n)*)\r?\n')
+        if (-not $head.Success) { throw 'GitHub Actions returned an invalid HTTP response.' }
+        $status = [int]$head.Groups['status'].Value
+        $headers = $head.Groups['headers'].Value
+        $body = $body.Substring($head.Length)
+    } while ($status -ge 100 -and $status -lt 200)
+
+    $exhausted = $headers -match '(?im)^x-ratelimit-remaining:[ \t]*0[ \t]*\r?$'
+    $retry = [regex]::Match($headers, '(?im)^retry-after:[ \t]*([0-9]{1,9})[ \t]*\r?$')
+    if ($status -eq 429 -or ($status -eq 403 -and ($exhausted -or $retry.Success -or $body -match '\brate limit\b'))) {
+        $reset = $null
+        $epoch = [regex]::Match($headers, '(?im)^x-ratelimit-reset:[ \t]*([0-9]{1,12})[ \t]*\r?$')
+        if ($exhausted -and $epoch.Success -and [long]$epoch.Groups[1].Value -le 253402300799) {
+            $reset = [DateTimeOffset]::FromUnixTimeSeconds([long]$epoch.Groups[1].Value)
+        }
+        if ($retry.Success) {
+            $retryAt = [DateTimeOffset]::UtcNow.AddSeconds([int]$retry.Groups[1].Value)
+            if (-not $reset -or $retryAt -gt $reset) { $reset = $retryAt }
+        }
+        $message = "GitHub Actions API rate limit reached (HTTP $status)."
+        if ($reset) { $message += " Retry after $($reset.ToString('yyyy-MM-dd HH:mm:ss ''UTC''', [Globalization.CultureInfo]::InvariantCulture))." }
+        else { $message += ' GitHub did not provide a reset time. Wait before retrying.' }
+        if ($exhausted -and -not $config) { $message += ' For authenticated requests, set UNITRACK_GITHUB_TOKEN in this PowerShell session.' }
+        throw $message
+    }
+    if ($status -ne 200) { throw "Read GitHub Actions metadata failed (HTTP $status). Check repository access and token permissions." }
+    try { $body | ConvertFrom-Json -ErrorAction Stop }
+    catch { throw 'GitHub Actions returned invalid release metadata JSON.' }
 }
 
 function Assert-CiRelease($Release) {

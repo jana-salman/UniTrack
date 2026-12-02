@@ -458,7 +458,10 @@ $startupOptions = @{ Stop = $Stop; ForwardOnly = $ForwardOnly; Ca = $CaCertifica
 
     $mutex = New-Object Threading.Mutex($false, 'UniTrack-Hosted-Startup')
     $locked = $false
+    # Keep the token available to metadata checks without passing it to Minikube or the port-forward.
+    $script:startupGitHubToken = $env:UNITRACK_GITHUB_TOKEN
     try {
+        $env:UNITRACK_GITHUB_TOKEN = $null
         try { $locked = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
         if (-not $locked) { throw 'Another UniTrack launcher is running.' }
         if ($options.Stop) { Stop-StartupForward }
@@ -468,6 +471,8 @@ $startupOptions = @{ Stop = $Stop; ForwardOnly = $ForwardOnly; Ca = $CaCertifica
             finally { if ($renderRoot) { Remove-StartupScratch $renderRoot } }
         }
     } finally {
+        $env:UNITRACK_GITHUB_TOKEN = $script:startupGitHubToken
+        Remove-Variable startupGitHubToken -Scope Script
         if ($locked) { $mutex.ReleaseMutex() }
         $mutex.Dispose()
     }

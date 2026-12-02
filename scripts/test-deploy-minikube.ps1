@@ -4,11 +4,13 @@ $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('unitrack-deploy-tests-' + [gu
 New-Item -ItemType Directory $testRoot | Out-Null
 $oldUrl = $env:NEXT_PUBLIC_SUPABASE_URL
 $oldKey = $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY
+$oldCiToken = $env:UNITRACK_GITHUB_TOKEN
 $passed = 0
 $failed = 0
 
 & $module {
     $script:realTool = (Get-Item Function:Invoke-Tool).ScriptBlock
+    $script:realCiMetadata = (Get-Item Function:Get-CiMetadata).ScriptBlock
 
     function script:New-Labels($Name, $Revision) {
         @{
@@ -87,6 +89,11 @@ $failed = 0
     function script:Invoke-Tool {
         param($Tool, [string[]]$Arguments, $Action, [int]$Seconds = 30, [string]$InputText, [switch]$WebBuildProgress)
         $script:state.calls.Add("$Tool $($Arguments -join ' ')")
+        if ($Tool -ceq 'curl' -and $script:state.ciHttp) {
+            $script:state.ciArguments = $Arguments
+            $script:state.ciStdin = $InputText
+            return $script:state.ciHttp
+        }
         if ($Tool -eq 'git' -and $Action -eq 'Read approved Web Auth template') {
             return 'NEXT_PUBLIC_SUPABASE_URL=https://abcdefghijklmnopqrst.supabase.co'
         }
@@ -398,6 +405,77 @@ function New-HostedParameters {
 }
 
 try {
+    $env:UNITRACK_GITHUB_TOKEN = $null
+    Run-Test 'GitHub metadata uses anonymous HTTPS without a token' {
+        $metadata = & $module {
+            $script:state.ciHttp = "HTTP/2 200`r`ncontent-type: application/json`r`n`r`n" + (Json @{ id = 123 })
+            & $script:realCiMetadata 'runs/123/attempts/1'
+        }
+        $state = Get-State
+        Assert-True ($metadata.id -eq 123 -and -not $state.ciStdin -and $state.ciArguments -cnotcontains '--config') 'Expected anonymous release metadata.'
+        Assert-True ($state.ciArguments[0] -ceq '--disable' -and $state.ciArguments -cnotcontains '--location' -and
+            $state.ciArguments[-1] -ceq 'https://api.github.com/repos/jana-salman/UniTrack/actions/runs/123/attempts/1') 'Expected a fixed HTTPS endpoint with curl defaults disabled.'
+    }
+    Run-Test 'GitHub metadata passes the optional token only through stdin' {
+        $env:UNITRACK_GITHUB_TOKEN = 'fixture_metadata_canary'
+        try {
+            $metadata = & $module {
+                $script:state.ciHttp = "HTTP/1.1 200 OK`r`ncontent-type: application/json`r`n`r`n" + (Json @{ jobs = @() })
+                & $script:realCiMetadata 'runs/123/attempts/1/jobs'
+            }
+            $state = Get-State
+            Assert-True ($null -ne $metadata.jobs -and $state.ciArguments -ccontains '--config' -and
+                $state.ciArguments[-2] -ceq '-' -and ($state.ciArguments -join ' ') -cnotmatch 'fixture_metadata_canary' -and
+                $state.ciStdin -ceq ('header = "Authorization: Bearer fixture_metadata_canary"' + [char]10)) 'Expected stdin-only authentication.'
+            $presentInChild = & $module {
+                & $script:realTool node @('-e', 'process.stdout.write(String(Object.hasOwn(process.env, "UNITRACK_GITHUB_TOKEN")))') 'Check child environment' 10
+            }
+            Assert-True ($presentInChild -ceq 'false') 'Expected the process wrapper to remove the token from the child environment.'
+        } finally { $env:UNITRACK_GITHUB_TOKEN = $null }
+    }
+    Run-Test 'startup can verify metadata after clearing the token from its environment' {
+        $metadata = & $module {
+            $script:startupGitHubToken = 'fixture_startup_canary'
+            try {
+                $script:state.ciHttp = "HTTP/2 200`r`n`r`n" + (Json @{ id = 123 })
+                & $script:realCiMetadata 'runs/123/attempts/1'
+            } finally { Remove-Variable startupGitHubToken -Scope Script }
+        }
+        Assert-True ($metadata.id -eq 123 -and (Get-State).ciStdin -cmatch 'Authorization: Bearer fixture_startup_canary') 'Expected authentication from startup process memory.'
+    }
+    Run-Test 'GitHub primary rate limits report the UTC reset and an authentication option' {
+        Expect-Error {
+            & $module {
+                $epoch = [DateTimeOffset]::Parse('2026-12-02T15:03:04Z').ToUnixTimeSeconds()
+                $script:state.ciHttp = "HTTP/2 403`r`nX-RateLimit-Remaining: 0`r`nX-RateLimit-Reset: $epoch`r`n`r`n{}"
+                & $script:realCiMetadata 'runs/123/attempts/1'
+            }
+        } 'rate limit reached \(HTTP 403\).*Retry after 2026-12-02 15:03:04 UTC.*UNITRACK_GITHUB_TOKEN'
+    }
+    Run-Test 'GitHub secondary rate limits report Retry-After' {
+        Expect-Error {
+            & $module {
+                $script:state.ciHttp = "HTTP/2 429`r`nRetry-After: 90`r`n`r`n{}"
+                & $script:realCiMetadata 'runs/123/attempts/1/jobs'
+            }
+        } 'rate limit reached \(HTTP 429\).*Retry after \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC'
+    }
+    Run-Test 'GitHub metadata errors omit the response body' {
+        Expect-Error {
+            & $module {
+                $script:state.ciHttp = "HTTP/2 403`r`nx-ratelimit-remaining: 12`r`n`r`nfixture_private_body"
+                & $script:realCiMetadata 'runs/123/attempts/1'
+            }
+        } '^Read GitHub Actions metadata failed \(HTTP 403\)\. Check repository access and token permissions\.$'
+    }
+    Run-Test 'malformed GitHub tokens and metadata paths fail before starting curl' {
+        $env:UNITRACK_GITHUB_TOKEN = "invalid`nvalue"
+        try {
+            Expect-Error { & $module { & $script:realCiMetadata 'runs/123/attempts/1' } } '^UNITRACK_GITHUB_TOKEN is not a valid token format\.$'
+            Expect-Error { & $module { & $script:realCiMetadata '../elsewhere' } } '^Unexpected GitHub Actions metadata path\.$'
+            Assert-True ((Get-State).calls.Count -eq 0) 'Expected metadata validation to fail before invoking curl.'
+        } finally { $env:UNITRACK_GITHUB_TOKEN = $null }
+    }
     Run-Test 'hosted Web progress reports only known stages and includes the last stage in failures' {
         $output = & $module {
             $fixture = "console.error('#5 [dependencies 9/9] RUN npm ci private-fixture'); console.error('#10 8.4   Running TypeScript ...'); console.error('private-fixture'); process.exitCode = 7"
@@ -796,6 +874,7 @@ try {
 } finally {
     $env:NEXT_PUBLIC_SUPABASE_URL = $oldUrl
     $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = $oldKey
+    $env:UNITRACK_GITHUB_TOKEN = $oldCiToken
     Remove-Module $module
     $resolved = (Resolve-Path -LiteralPath $testRoot).ProviderPath
     if ($resolved -eq [IO.Path]::GetFullPath($testRoot) -and

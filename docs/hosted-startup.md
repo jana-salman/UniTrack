@@ -42,6 +42,23 @@ If localhost:4301 stops responding while Minikube and hosted Web are running, re
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-unitrack.ps1 -ForwardOnly
 ~~~
 
+## GitHub API rate limits
+
+The launcher verifies the approved release against GitHub Actions. Requests are anonymous by default. If GitHub rate-limits them, the launcher reports the next retry time in UTC when GitHub provides one. Either wait until that time or use a short-lived fine-grained GitHub personal access token scoped to `jana-salman/UniTrack` with **Actions: Read**. You can create it in GitHub settings. GitHub CLI is optional.
+
+In the elevated PowerShell used for startup, with transcription off, run this from the repository root. Paste the token at the hidden prompt. The environment variable is removed when the launcher exits.
+
+~~~powershell
+$entry = Read-Host 'GitHub token' -AsSecureString
+try {
+    $env:UNITRACK_GITHUB_TOKEN = [Net.NetworkCredential]::new('', $entry).Password
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-unitrack.ps1
+} finally {
+    Remove-Item Env:UNITRACK_GITHUB_TOKEN -ErrorAction SilentlyContinue
+    $entry.Dispose()
+}
+~~~
+
 ## Shared database
 
 Use read-only checks for routine startup. Before making reservations, handovers, returns, or equipment updates, coordinate an owner-approved demo item, accounts, slot, and record retention with the team. Assign each simultaneous tester a distinct item and slot. Preserve existing demo reservations and history unless the owner separately approves a change.
