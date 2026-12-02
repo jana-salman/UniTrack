@@ -15,7 +15,7 @@ $startupOptions = @{ Stop = $Stop; Ca = $CaCertificatePath }
     $HostedPoolerHost = 'aws-0-eu-west-1.pooler.supabase.com'
     $RolloutSeconds = 120
     $names = @('users', 'equipment', 'loans', 'web')
-    $releasePath = Join-Path $script:root 'scripts/releases/ci-31.json'
+    $releasePath = Join-Path $script:root 'scripts/releases/sprint3-final.json'
     $stateRoot = Join-Path $env:LOCALAPPDATA 'UniTrack/startup'
     $reportRoot = Join-Path ([IO.Path]::GetTempPath()) 'unitrack-deployments'
     $renderRoot = Join-Path ([IO.Path]::GetTempPath()) ('unitrack-start-render-' + [guid]::NewGuid())
