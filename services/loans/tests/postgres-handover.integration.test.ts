@@ -23,12 +23,13 @@ import { checklistVersionOf, confirmHandover, recoverHandover } from "../lib/han
 import { borrowerIneligible, borrowerUnavailable, borrowerUnverified, type BorrowerPort } from "../lib/users-http";
 import { getHandoverDetails } from "../lib/handover/queries";
 import { LoansError } from "../lib/errors";
+import { createReservation } from "../lib/reservations/create";
 import { inspection, resolveInspection } from "../lib/returns/resolve-inspection";
 import { confirmReturn } from "../lib/returns/service";
 import { cancelReservation } from "../lib/reservations/cancel";
 vi.mock("../lib/equipment-http", () => ({ releaseReservedEquipment: vi.fn() }));
 
-const expectedDatabaseUrl = "postgresql://unitrack_local_test:local_test_only@127.0.0.1:55433/unitrack_test";
+const expectedDatabaseUrl = "postgresql://unitrack_local_test:local_test_only@127.0.0.1:" + Number(process.env.UNITRACK_LOCAL_TEST_PORT ?? "55433") + "/unitrack_test";
 const configuredDatabaseUrl = process.env.UNITRACK_TEST_DATABASE_URL;
 const localDescribe = configuredDatabaseUrl ? describe.sequential : describe.skip;
 
@@ -189,6 +190,31 @@ localDescribe("C430PRJCT-40 handover on disposable PostgreSQL", () => {
   afterAll(async () => {
     database.pool = null;
     await Promise.all([admin?.end(), loansPool?.end(), equipmentPool?.end(), usersPool?.end()]);
+  });
+
+  it("runs a student reservation through assistant handover, return and inspection", async () => {
+    const itemId = id("973");
+    await admin.query("insert into public.equipment_items (id, asset_code, name, category_id, lab_id, status, condition) values ($1, 'S3-LIFECYCLE', 'Synthetic equipment', 7201, $2, 'available', 'good')", [itemId, labId]);
+    const now = Date.now();
+    const reservation = await createReservation({
+      itemId, startAt: new Date(now - 1000).toISOString(), endAt: new Date(now + 3600000).toISOString(),
+    }, { ...actor, sub: borrowerId, role: "student" }, {
+      async getReservationItem(id) {
+        const item = await equipment.getItem(id, labId);
+        return item && { id, lab_id: labId, status: item.status, is_restricted: false };
+      },
+      async getReservationComponents() { return []; },
+    }, new Date(now - 2000));
+    const { loanId } = await submit(reservation.id, {
+      studentConfirmed: true, acknowledgedMissing: [],
+      conditions: [{ kitComponentId: null, checked: true, conditionStatus: "good", notes: "" }],
+    });
+    expect(await itemStatus(itemId)).toBe("checked_out");
+    await confirmReturn(loanId, { conditions: [{ kitComponentId: null, conditionStatus: "damaged", notes: "Check casing" }] }, actor, equipment);
+    expect(await itemStatus(itemId)).toBe("inspection_required");
+    await expect(resolveInspection(loanId, actor, equipment, { outcome: "repair", recovered: [], note: "Confirmed damage" })).resolves.toEqual({ status: "under_maintenance" });
+    expect(await itemStatus(itemId)).toBe("under_maintenance");
+    expect(await loansFor(reservation.id)).toEqual([expect.objectContaining({ id: loanId, returned_at: expect.any(Date) })]);
   });
 
   async function damagedReturn(key: "inspectionRace" | "inspectionRollback" | "inspectionRecovery") {

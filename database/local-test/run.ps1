@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
   [switch]$KeepDatabase,
-  [switch]$Minikube
+  [switch]$Minikube,
+  [ValidateRange(1024, 65535)][int]$Port = 55433
 )
 
 $ErrorActionPreference = 'Stop'
@@ -11,11 +12,12 @@ $projectName = 'unitrack-sprint2-verification'
 if ($Minikube) {
   $projectName = 'unitrack-minikube-db-test'
 }
-$databaseUrl = 'postgresql://unitrack_local_test:local_test_only@127.0.0.1:55433/unitrack_test'
+if ($Minikube -and $Port -ne 55433) { throw "Minikube verification requires port 55433." }
+$databaseUrl = "postgresql://unitrack_local_test:local_test_only@127.0.0.1:$Port/unitrack_test"
 $containerStarted = $false
 $runSucceeded = $false
 $previousComposeTestPort = $env:UNITRACK_LOCAL_TEST_PORT
-$env:UNITRACK_LOCAL_TEST_PORT = '55433'
+$env:UNITRACK_LOCAL_TEST_PORT = [string]$Port
 
 function Assert-LastExitCode([string]$step) {
   if ($LASTEXITCODE -ne 0) {
@@ -42,7 +44,7 @@ try {
       throw 'The Minikube test project already exists. Inspect it before running the harness again.'
     }
   }
-  Write-Host 'Starting isolated disposable PostgreSQL on 127.0.0.1:55433...'
+  Write-Host "Starting isolated disposable PostgreSQL on 127.0.0.1:$Port..."
   # Request cleanup before startup so a partial create/start failure cannot
   # leave this explicitly named local project behind.
   $containerStarted = $true
@@ -154,6 +156,8 @@ try {
       npm test --workspace=@unitrack/loans -- --run tests/postgres-reservation-status-guard.integration.test.ts
       Assert-LastExitCode 'PostgreSQL reservation status guard integration test'
       Write-Host 'Running real PostgreSQL handover (C430PRJCT-40) integration tests as restricted service roles...'
+      npm test --workspace=@unitrack/loans -- --run tests/postgres-overdue.integration.test.ts
+      Assert-LastExitCode "PostgreSQL overdue integration tests"
       npm test --workspace=@unitrack/loans -- --run tests/postgres-handover.integration.test.ts
       Assert-LastExitCode 'PostgreSQL handover integration test'
     }

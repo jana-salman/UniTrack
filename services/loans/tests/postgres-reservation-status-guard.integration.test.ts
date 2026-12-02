@@ -1,7 +1,7 @@
 import { Pool, type PoolClient } from "pg";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 
-const expectedUrl = "postgresql://unitrack_local_test:local_test_only@127.0.0.1:55433/unitrack_test";
+const expectedUrl = "postgresql://unitrack_local_test:local_test_only@127.0.0.1:" + Number(process.env.UNITRACK_LOCAL_TEST_PORT ?? "55433") + "/unitrack_test";
 const configuredUrl = process.env.UNITRACK_TEST_DATABASE_URL;
 const localDescribe = configuredUrl ? describe.sequential : describe.skip;
 const assistantId = "00000000-0000-4000-8000-000000000001";
