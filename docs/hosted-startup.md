@@ -36,6 +36,12 @@ Close the launcher-owned port-forward with the command below. Hosted Pods, Minik
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-unitrack.ps1 -Stop
 ~~~
 
+If localhost:4301 stops responding while Minikube and hosted Web are running, restore the forward from the repository root. This checks the existing target and verifies HTTP access without running a release update. The launcher saves forwarding errors to `%LOCALAPPDATA%\UniTrack\startup\port-forward.stderr.log`.
+
+~~~powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-unitrack.ps1 -ForwardOnly
+~~~
+
 ## Shared database
 
 Use read-only checks for routine startup. Before making reservations, handovers, returns, or equipment updates, coordinate an owner-approved demo item, accounts, slot, and record retention with the team. Assign each simultaneous tester a distinct item and slot. Preserve existing demo reservations and history unless the owner separately approves a change.

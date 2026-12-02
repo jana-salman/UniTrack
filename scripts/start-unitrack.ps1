@@ -1,9 +1,10 @@
 [CmdletBinding()]
-param([switch]$Stop, [string]$CaCertificatePath)
+param([switch]$Stop, [switch]$ForwardOnly, [string]$CaCertificatePath)
 
 $ErrorActionPreference = 'Stop'
+if ($Stop -and $ForwardOnly) { throw 'Choose either -Stop or -ForwardOnly.' }
 $startupModule = Import-Module (Join-Path $PSScriptRoot 'MinikubeDeployment.psm1') -PassThru -Force
-$startupOptions = @{ Stop = $Stop; Ca = $CaCertificatePath }
+$startupOptions = @{ Stop = $Stop; ForwardOnly = $ForwardOnly; Ca = $CaCertificatePath }
 
 & $startupModule {
     param($options)
@@ -72,10 +73,12 @@ $startupOptions = @{ Stop = $Stop; Ca = $CaCertificatePath }
                 throw 'Port 4301 already has a listener that was not recognized as the hosted Web forward.'
             }
         } else {
-            $p = Start-Process -FilePath (Get-Command kubectl.exe -CommandType Application).Source -ArgumentList $forwardArgs -PassThru -WindowStyle Hidden
+            New-Item -ItemType Directory -Force $stateRoot | Out-Null
+            $errorLog = Join-Path $stateRoot 'port-forward.stderr.log'
+            $p = Start-Process -FilePath (Get-Command kubectl.exe -CommandType Application).Source -ArgumentList $forwardArgs -PassThru -WindowStyle Hidden -RedirectStandardError $errorLog
             try {
                 $owned = Get-StartupForward $p.Id
-                if (-not $owned) { throw 'Could not confirm the hosted Web port-forward process.' }
+                if (-not $owned) { throw "Could not confirm the hosted Web port-forward process. See $errorLog." }
                 Save-StartupState 'port-forward' @{ id = $p.Id; started = $owned.CreationDate.ToUniversalTime().ToString('o') }
             } catch {
                 if (-not $p.HasExited) { $p.Kill() }
@@ -89,9 +92,18 @@ $startupOptions = @{ Stop = $Stop; Ca = $CaCertificatePath }
                 if ($code -cne '200') { throw 'Unexpected hosted Web response.' }
             }
         } catch {
-            if ($owned) { Stop-StartupForward }
+            if ($owned) {
+                Stop-StartupForward
+                throw "Hosted Web did not respond through the new port-forward. See $errorLog."
+            }
             throw
         }
+    }
+
+    function Restore-StartupForward {
+        Assert-Target
+        Start-StartupForward
+        Write-Host 'UniTrack is ready at http://localhost:4301'
     }
 
     function Assert-StartupStorage {
@@ -449,7 +461,9 @@ $startupOptions = @{ Stop = $Stop; Ca = $CaCertificatePath }
     try {
         try { $locked = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
         if (-not $locked) { throw 'Another UniTrack launcher is running.' }
-        if ($options.Stop) { Stop-StartupForward } else {
+        if ($options.Stop) { Stop-StartupForward }
+        elseif ($options.ForwardOnly) { Restore-StartupForward }
+        else {
             try { Invoke-Startup }
             finally { if ($renderRoot) { Remove-StartupScratch $renderRoot } }
         }
