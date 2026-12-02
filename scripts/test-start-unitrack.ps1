@@ -31,15 +31,28 @@ $realForwardStop = (Get-Item Function:Stop-StartupForward).ScriptBlock
 function Get-Command { [pscustomobject]@{ Source = 'mock' } }
 function minikube {
     $global:LASTEXITCODE = 0
-    if ($args -contains 'start') { $calls.Add('start:minikube'); return }
+    if ($args -contains 'start') {
+        Assert-Equal ($args -contains '--keep-context') ($state.context -eq 'other') 'preserve existing context'
+        $calls.Add('start:minikube')
+        return
+    }
     if ($state.stopped) { '{"Host":"Stopped","APIServer":"Stopped","Kubeconfig":"Stopped"}' }
     else { '{"Host":"Running","APIServer":"Running","Kubeconfig":"Configured"}' }
 }
-function kubectl { $global:LASTEXITCODE = 0; 'minikube' }
 function Invoke-Tool($Tool, $Arguments, $Action) {
     switch ($Action) {
         'Verify local Docker context' { 'npipe://test' }
         'Check default Docker context' { 'desktop-linux' }
+        'Read startup Kubernetes context' {
+            Assert-Equal ($Arguments -join ' ') 'config view -o jsonpath={.current-context}' 'read unset context without error'
+            $state.context
+        }
+        'Select the existing Minikube context' {
+            Assert-Equal ($Arguments -join ' ') 'config use-context minikube' 'select Minikube'
+            Assert-Equal $state.context '' 'replace only an unset context'
+            $state.context = 'minikube'
+            $calls.Add('context:minikube')
+        }
         default { throw "Unexpected tool call: $Action" }
     }
 }
@@ -49,14 +62,21 @@ function Invoke-Docker($Arguments, $Action) {
 }
 function Assert-StartupStorage { if ($state.unprotected) { throw 'Unprotected storage' }; $calls.Add('storage:verified') }
 function Assert-OriginalHostedProject {}
-function Assert-Target { param([switch]$AllowMissingNamespace) }
+function Assert-Target {
+    param([switch]$AllowMissingNamespace)
+    if ($state.context -cne 'minikube') { throw 'Expected the Minikube context.' }
+}
 function Assert-HostedSecrets {}
 function Confirm-StartupAction($Phrase) { $calls.Add($Phrase) }
 function Read-StartupState($Name) { if ($Name -eq 'loans-evidence') { $state.evidence } }
 function Save-StartupState($Name, $Value) { $state.evidence = $Value }
 function Read-Host {
     param($Prompt, [switch]$AsSecureString)
-    if ($Prompt -eq 'Enter the approved Supabase publishable key') { $calls.Add('input:public-key') }
+    if ($Prompt -eq 'Enter the approved Supabase publishable key') {
+        Assert-Equal $AsSecureString.IsPresent $true 'hidden publishable key prompt'
+        $calls.Add('input:public-key')
+        return (ConvertTo-SecureString " sb_publishable_prompt_fixture`t" -AsPlainText -Force)
+    }
     ConvertTo-SecureString 'synthetic fixture' -AsPlainText -Force
 }
 function Get-Item { [pscustomobject]@{ PSIsContainer = $false; Length = 100; Name = 'prod-ca-2021.crt'; FullName = 'fake-certificate' } }
@@ -77,6 +97,10 @@ function Invoke-UniTrackDeployment {
     param($Environment, $HostedProjectRef, $HostedPoolerHost, $ConfirmHostedPrerequisites, $ReleasePath, $ReportRoot, $HostedBootstrap, [switch]$Apply)
     Assert-Equal $Environment 'Hosted' 'hosted release mode'
     Assert-Equal $ConfirmHostedPrerequisites $true 'hosted prerequisite gate'
+    Assert-AuthConfiguration
+    if ($calls.Contains('input:public-key')) {
+        Assert-Equal $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY 'sb_publishable_prompt_fixture' 'prompted key reaches deployment'
+    }
     if ($HostedBootstrap) {
         if ($Apply) { $calls.Add('prepare'); $state.prepared = $true } else { $calls.Add('dry-run') }
     } else {
@@ -123,9 +147,11 @@ $release = Read-Release $releasePath
 $fakeImages = @{ web = "unitrack-web:hosted-auth-$($release.revision.Substring(0, 12))-$('a' * 32)" }
 foreach ($name in 'users', 'equipment', 'loans') { $fakeImages[$name] = $release.images.$name }
 $options = @{ Ca = 'fake-certificate' }
-foreach ($scenario in 'fresh', 'configured', 'complete', 'partial', 'changed-binding', 'unprotected', 'update', 'update-rejected', 'update-dry-run-failed', 'old-partial') {
+foreach ($scenario in 'fresh', 'configured', 'complete', 'partial', 'changed-binding', 'unprotected', 'update', 'update-rejected', 'update-dry-run-failed', 'old-partial', 'other-context') {
     $calls = New-Object 'Collections.Generic.List[string]'
-    $state = @{ secrets = @{}; deployments = @{}; stopped = $false }
+    $state = @{ secrets = @{}; deployments = @{}; stopped = $false; context = 'minikube' }
+    if ($scenario -in 'fresh', 'update') { $state.context = '' }
+    if ($scenario -eq 'other-context') { $state.context = 'other'; $state.stopped = $true }
     if ($scenario -ne 'fresh') {
         $state.cluster = ObjectMetadata 'namespace'
         $state.ca = ObjectMetadata 'ca'
@@ -150,6 +176,13 @@ foreach ($scenario in 'fresh', 'configured', 'complete', 'partial', 'changed-bin
         Assert-Equal $calls.Count 0 $scenario
         continue
     }
+    if ($scenario -eq 'other-context') {
+        try { Invoke-Startup; throw 'Expected context guard' }
+        catch { Assert-Equal $_.Exception.Message 'Expected the Minikube context.' $scenario }
+        Assert-Equal $state.context 'other' $scenario
+        Assert-Equal ($calls -contains 'start:minikube') $true $scenario
+        continue
+    }
     if ($scenario -eq 'old-partial') {
         try { Invoke-Startup; throw 'Expected partial release refusal' }
         catch { Assert-Equal $_.Exception.Message 'Finish or recover the existing partial release before updating it.' $scenario }
@@ -161,7 +194,7 @@ foreach ($scenario in 'fresh', 'configured', 'complete', 'partial', 'changed-bin
     $oldUrl = $env:NEXT_PUBLIC_SUPABASE_URL
     $oldKey = $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY
     $env:NEXT_PUBLIC_SUPABASE_URL = "https://$HostedProjectRef.supabase.co"
-    $callerKey = if ($scenario -eq 'configured') { '' } else { 'synthetic public fixture' }
+    $callerKey = if ($scenario -in 'configured', 'update') { '' } else { 'sb_publishable_caller_fixture' }
     $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = $callerKey
     try {
         if ($scenario -eq 'update-dry-run-failed') {
@@ -198,7 +231,8 @@ foreach ($scenario in 'fresh', 'configured', 'complete', 'partial', 'changed-bin
     Assert-Equal ($calls -contains 'loans:verify') ($scenario -in 'fresh', 'configured', 'changed-binding') $scenario
     Assert-Equal ($calls -contains 'APPROVE WORKLOAD DEPLOYMENT minikube/unitrack-hosted') ($scenario -in 'fresh', 'configured', 'partial') $scenario
     Assert-Equal ($calls -contains 'start:minikube') ($scenario -eq 'fresh') $scenario
-    Assert-Equal ($calls -contains 'input:public-key') ($scenario -eq 'configured') $scenario
+    Assert-Equal ($calls -contains 'context:minikube') ($scenario -in 'fresh', 'update') $scenario
+    Assert-Equal ($calls -contains 'input:public-key') ($scenario -in 'configured', 'update') $scenario
     Assert-Equal ($calls -contains 'update:dry-run') ($scenario -eq 'update') $scenario
     Assert-Equal ($calls -contains 'update:apply') ($scenario -eq 'update') $scenario
     Assert-Equal ($calls -contains 'forward:reset') ($scenario -eq 'update') $scenario

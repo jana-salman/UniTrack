@@ -188,20 +188,27 @@ $startupOptions = @{ Stop = $Stop; Ca = $CaCertificatePath }
         @{ missing = $missing; update = $update }
     }
 
+    function Read-StartupPublishableKey {
+        $entry = Read-Host 'Enter the approved Supabase publishable key' -AsSecureString
+        try {
+            $key = [Net.NetworkCredential]::new('', $entry).Password.Trim()
+            if (-not $key) { throw 'The publishable key is required.' }
+            return $key
+        } finally { $entry.Dispose() }
+    }
+
     function Invoke-StartupRelease {
         param([switch]$Bootstrap)
         Confirm-StartupAction 'CONFIRM HOSTED DATABASE PREREQUISITES'
         $origin = "https://$HostedProjectRef.supabase.co"
         $priorUrl = $env:NEXT_PUBLIC_SUPABASE_URL
         $priorKey = $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY
-        $entry = $null
         try {
             if ($priorUrl -cnotin @($origin, "$origin/") -or [string]::IsNullOrWhiteSpace($priorKey)) {
-                $entry = Read-Host 'Enter the approved Supabase publishable key' -AsSecureString
-                if (-not $entry.Length) { throw 'The publishable key is required.' }
-                $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = [Net.NetworkCredential]::new('', $entry).Password
+                $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = Read-StartupPublishableKey
             }
             $env:NEXT_PUBLIC_SUPABASE_URL = $origin
+            Assert-AuthConfiguration
             $parameters = @{
                 Environment = 'Hosted'; HostedProjectRef = $HostedProjectRef; HostedPoolerHost = $HostedPoolerHost
                 ConfirmHostedPrerequisites = $true; ReleasePath = $releasePath; ReportRoot = $reportRoot; HostedBootstrap = $Bootstrap
@@ -214,7 +221,6 @@ $startupOptions = @{ Stop = $Stop; Ca = $CaCertificatePath }
             }
             Invoke-UniTrackDeployment @parameters -Apply
         } finally {
-            if ($entry) { $entry.Dispose() }
             $env:NEXT_PUBLIC_SUPABASE_URL = $priorUrl
             $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = $priorKey
         }
@@ -256,11 +262,8 @@ $startupOptions = @{ Stop = $Stop; Ca = $CaCertificatePath }
         $priorKey = $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY
         try {
             if ($missingImages -contains 'web') {
-                $entry = Read-Host 'Enter the approved Supabase publishable key' -AsSecureString
-                try {
-                    $env:NEXT_PUBLIC_SUPABASE_URL = "https://$HostedProjectRef.supabase.co"
-                    $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = [Net.NetworkCredential]::new('', $entry).Password
-                } finally { $entry.Dispose() }
+                $env:NEXT_PUBLIC_SUPABASE_URL = "https://$HostedProjectRef.supabase.co"
+                $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = Read-StartupPublishableKey
                 Assert-AuthConfiguration
                 $authProbe = Get-Content -LiteralPath (Join-Path $script:root 'scripts/check-hosted-auth.cjs') -Raw
                 Invoke-Tool node @('-e', $authProbe, $env:NEXT_PUBLIC_SUPABASE_URL) 'Verify hosted Auth public key and TLS' 15 $env:NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY | Out-Null
@@ -300,6 +303,9 @@ $startupOptions = @{ Stop = $Stop; Ca = $CaCertificatePath }
         if ($platform -cnotmatch '^linux/(x86_64|amd64)$') { throw 'The approved release requires Linux amd64.' }
         Assert-StartupStorage
         $saved = Read-StartupState 'loans-evidence'
+        # Reading the field from kubeconfig succeeds even when no context is selected.
+        $contextQuery = @('config', 'view', '-o', 'jsonpath={.current-context}')
+        $currentContext = Invoke-Tool kubectl $contextQuery 'Read startup Kubernetes context'
         $status = minikube -p minikube status --output=json 2>$null
         $running = $false
         if ($LASTEXITCODE -eq 0 -and $status) {
@@ -308,10 +314,12 @@ $startupOptions = @{ Stop = $Stop; Ca = $CaCertificatePath }
         }
         if (-not $running) {
             if ((Invoke-Tool docker @('context', 'show') 'Check default Docker context') -cne $DockerContext) { throw 'Select Docker context desktop-linux before starting Minikube.' }
-            $currentContext = kubectl config current-context 2>$null
-            $keepContext = if ($currentContext -and $currentContext -cne 'minikube') { @('--keep-context') } else { @() }
+            $keepContext = @(if ($currentContext -and $currentContext -cne 'minikube') { '--keep-context' })
             minikube -p minikube start --driver=docker --container-runtime=containerd @keepContext
             if ($LASTEXITCODE -ne 0) { throw 'Minikube could not start.' }
+        }
+        if (-not $currentContext -and -not (Invoke-Tool kubectl $contextQuery 'Read startup Kubernetes context')) {
+            Invoke-Tool kubectl @('config', 'use-context', 'minikube') 'Select the existing Minikube context' | Out-Null
         }
         $release = Read-Release $releasePath
         Assert-OriginalHostedProject $release.revision
