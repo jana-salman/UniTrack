@@ -1,10 +1,10 @@
 {
-  "revision": "3cbc647910444d1a3a0a3f41b3ac5c1060ab5bbc",
-  "runId": "46865069900",
+  "revision": "036899970b0d540b5c2d4dc05780cd2cda8cbf29",
+  "runId": "46926349024",
   "attempt": 1,
   "images": {
-    "users": "ghcr.io/jana-salman/unitrack-users@sha256:27c230a73d705b0732f674fcbb54fce05068a80b805b0a3b57d80b49d8c3f82d",
-    "equipment": "ghcr.io/jana-salman/unitrack-equipment@sha256:000220b15ccd9a41317ff80fc7f6aac65cd52fa15e0e6e8c3091defcd1a9f45a",
-    "loans": "ghcr.io/jana-salman/unitrack-loans@sha256:dc9a4ff5652aaf06ce0a59516e66c7246ed3c2ef875116d6e7f236876413ccd1"
+    "users": "ghcr.io/jana-salman/unitrack-users@sha256:7f29f159107ebf2e35d7198c06e1739910e234c282ba518e061200fba9491f6d",
+    "equipment": "ghcr.io/jana-salman/unitrack-equipment@sha256:d9db6d88a1a20fef356dad920fd1f73edab7c74929e247766e163f529e39b934",
+    "loans": "ghcr.io/jana-salman/unitrack-loans@sha256:235177098aed47b6f835ec3e9c5b65d6321afe071361ff87a554ef63ac78a1b1"
   }
 }
