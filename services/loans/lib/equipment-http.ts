@@ -73,6 +73,13 @@ export async function markEquipmentOverdue(loanId: string, itemId: string, labId
   if (!isEquipmentStatusChangeResult(result) || result.itemId !== itemId || result.status !== "overdue" || !result.changed) throw uncertain();
 }
 
+export async function releaseReservedEquipment(itemId: string, reservationId: string, actor: UserIdentity, lease: string): Promise<void> {
+  const result = await call({ kind: "service", sub: "loans", role: "service", lab_id: null, rid: actor.rid },
+    "/internal/reservation-release", { itemId, reservationId, borrowerId: actor.sub, labId: actor.lab_id, lease });
+  if (result && typeof result === "object" && "changed" in result && result.changed === false) return;
+  if (!isEquipmentStatusChangeResult(result) || result.itemId !== itemId || result.status !== "available") throw uncertain();
+}
+
 async function getItem(identity: UserIdentity, id: string, labId: number): Promise<ReturnEquipmentItem | null> {
   try {
     const data = await call(identity, "/items/" + encodeURIComponent(id));

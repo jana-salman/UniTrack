@@ -84,6 +84,9 @@ export async function confirmReturn(loanId: string, raw: unknown, actor: UserIde
       throw conflict("This loan has already been returned.");
     }
     if (!op) {
+      // Order pickup-window selection against cancellation. The reserved return
+      // plan remains visible to cancellation after this transaction commits.
+      await client.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", ["loans:item:" + loan.item_id]);
       const pickup = await client.query<PickupCondition>("select id, kit_component_id, condition_status, notes from public.condition_records where loan_id = $1 and item_id = $2 and lab_id = $3 and phase = 'pickup' order by recorded_at, id", [loan.id, loan.item_id, actor.lab_id]);
       try { validateReturnChecklist(pickup.rows, input.conditions); }
       catch (error) { throw conflict(error instanceof Error ? error.message : "Invalid pickup checklist."); }
